@@ -163,3 +163,7 @@ jobs:
       - name: Build Docker DeviceGateway
         run: |
           docker build -t climate-hub/device-gateway:latest -f deploy/Dockerfile.device-gateway .
+
+      - name: Build Docker Migrator
+        run: |
+          docker build -t climate-hub/migrator:latest -f deploy/docker/Dockerfile.migrator .

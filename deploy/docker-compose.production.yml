@@ -117,6 +117,7 @@ services:
     container_name: climate-hub-gateway
     environment:
       DOTNET_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:5001
       Postgres__ConnectionString: "Host=postgres;Port=5432;Database=climate_hub;Username=climate_hub;Password=${POSTGRES_PASSWORD}"
       Mqtt__Host: mosquitto
       Mqtt__Port: "1883"
@@ -142,12 +143,11 @@ services:
     restart: unless-stopped
 
   migrator:
-    image: climatehub/api:${CLIMATE_HUB_VERSION:-latest}
+    image: climatehub/migrator:${CLIMATE_HUB_VERSION:-latest}
     container_name: climate-hub-migrator
     environment:
-      ASPNETCORE_ENVIRONMENT: Migration
+      DOTNET_ENVIRONMENT: Production
       Postgres__ConnectionString: "Host=postgres;Port=5432;Database=climate_hub;Username=climate_hub;Password=${POSTGRES_PASSWORD}"
-    command: ["dotnet", "ClimateHub.Api.dll", "--migrate-only"]
     depends_on:
       postgres:
         condition: service_healthy
