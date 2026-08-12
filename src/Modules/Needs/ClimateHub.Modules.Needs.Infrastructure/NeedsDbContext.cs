@@ -102,6 +102,30 @@ public class RoomParameterEvaluationStateRepository(NeedsDbContext ctx) : IRoomP
         ctx.RoomParameterEvaluationStates.Update(state);
         await ctx.SaveChangesAsync(ct);
     }
+
+    public async Task<IReadOnlyCollection<RoomId>> GetRoomIdsWithPendingViolationCandidatesAsync(CancellationToken ct = default)
+    {
+        var activeStatuses = new[]
+        {
+            NeedStatus.Detected, NeedStatus.Planning, NeedStatus.Planned,
+            NeedStatus.Executing, NeedStatus.WaitingForEffect, NeedStatus.Blocked
+        };
+
+        // Rooms whose persisted evaluation state still holds a violation start timestamp
+        // (T0) but for which no active Need exists for that parameter yet. The periodic
+        // worker re-evaluates these rooms so a sustained violation can be confirmed once
+        // MinimumViolationDuration elapses — even when no Need has been created (yet).
+        var rooms = await ctx.RoomParameterEvaluationStates
+            .Where(s => s.ViolationSince.HasValue
+                && !ctx.Needs.Any(n => n.RoomId == s.RoomId
+                    && n.SourceParameterCode == s.ParameterCode
+                    && activeStatuses.Contains(n.Status)))
+            .Select(s => s.RoomId)
+            .Distinct()
+            .ToListAsync(ct);
+
+        return rooms;
+    }
 }
 
 public class NeedsRepository(NeedsDbContext ctx) : INeedRepository

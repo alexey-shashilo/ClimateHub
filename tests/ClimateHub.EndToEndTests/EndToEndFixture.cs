@@ -132,6 +132,7 @@ public class EndToEndFixture : WebApplicationFactory<Program>, IAsyncLifetime
             });
             services.AddScoped<ClimateHub.DeviceGateway.Services.TelemetryIngestionHandler>();
             services.AddScoped<ClimateHub.DeviceGateway.Services.CommandEventConsumer>();
+            services.AddSingleton<ClimateHub.DeviceGateway.GatewayRuntimeState>();
             services.AddHostedService<ClimateHub.DeviceGateway.DeviceGatewayWorker>();
         });
         builder.ConfigureAppConfiguration((context, config) =>

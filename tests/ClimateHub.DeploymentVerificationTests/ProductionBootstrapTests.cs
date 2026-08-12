@@ -68,6 +68,9 @@ public class ProductionBootstrapTests : IAsyncLifetime
     {
         await _mqtt.DisposeAsync();
         await _postgres.DisposeAsync();
+        System.Environment.SetEnvironmentVariable("Postgres__ConnectionString", null);
+        System.Environment.SetEnvironmentVariable("Mqtt__Host", null);
+        System.Environment.SetEnvironmentVariable("Mqtt__Port", null);
     }
 
     [Fact]

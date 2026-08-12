@@ -26,11 +26,21 @@ public class NeedEngineWorker : BackgroundService
             using var scope = _scopeFactory.CreateScope();
             var evalService = scope.ServiceProvider.GetRequiredService<NeedEvaluationService>();
             var needRepo = scope.ServiceProvider.GetRequiredService<INeedRepository>();
+            var evalStateRepo = scope.ServiceProvider.GetRequiredService<IRoomParameterEvaluationStateRepository>();
 
             var activeNeeds = await needRepo.GetActiveAsync(stoppingToken);
             var roomsFromNeeds = activeNeeds.Select(n => n.RoomId).Distinct().ToList();
 
-            foreach (var roomId in roomsFromNeeds)
+            // Also recover any persisted, unconfirmed violation candidate (a restart inside
+            // the confirmation window must not lose detection).
+            var candidateRooms = await evalStateRepo.GetRoomIdsWithPendingViolationCandidatesAsync(stoppingToken);
+
+            var recoveryRooms = roomsFromNeeds
+                .Concat(candidateRooms)
+                .Distinct()
+                .ToList();
+
+            foreach (var roomId in recoveryRooms)
             {
                 if (stoppingToken.IsCancellationRequested) break;
                 try
@@ -43,7 +53,7 @@ public class NeedEngineWorker : BackgroundService
                     _logger.LogWarning(ex, "Startup recovery evaluation failed for room {Room}", roomId);
                 }
             }
-            _logger.LogInformation("NeedEngineWorker startup recovery completed for {Count} rooms", roomsFromNeeds.Count);
+            _logger.LogInformation("NeedEngineWorker startup recovery completed for {Count} rooms", recoveryRooms.Count);
         }
         catch (Exception ex)
         {
@@ -56,11 +66,20 @@ public class NeedEngineWorker : BackgroundService
             {
                 using var scope = _scopeFactory.CreateScope();
                 var needRepo = scope.ServiceProvider.GetRequiredService<INeedRepository>();
+                var evalStateRepo = scope.ServiceProvider.GetRequiredService<IRoomParameterEvaluationStateRepository>();
                 var evalService = scope.ServiceProvider.GetRequiredService<NeedEvaluationService>();
 
-                // Reconciliation: scan all rooms with active needs that require processing
+                // Reconciliation: scan all rooms with active needs that require processing,
+                // PLUS rooms that currently hold an unconfirmed violation candidate so a
+                // sustained violation can be confirmed into a Need after the window elapses.
                 var pendingNeeds = await needRepo.GetNeedsPendingReconciliationAsync(stoppingToken);
-                var roomsToEvaluate = pendingNeeds.Select(n => n.RoomId).Distinct().ToList();
+                var roomsFromNeeds = pendingNeeds.Select(n => n.RoomId).Distinct().ToList();
+                var candidateRooms = await evalStateRepo.GetRoomIdsWithPendingViolationCandidatesAsync(stoppingToken);
+
+                var roomsToEvaluate = roomsFromNeeds
+                    .Concat(candidateRooms)
+                    .Distinct()
+                    .ToList();
 
                 foreach (var roomId in roomsToEvaluate)
                 {

@@ -112,6 +112,7 @@ public class FullStackFixture : WebApplicationFactory<Program>, IAsyncLifetime
         gwBuilder.Services.AddEngineeringSystemsModule(PostgresConnectionString);
         gwBuilder.Services.AddScoped<ClimateHub.DeviceGateway.Services.TelemetryIngestionHandler>();
         gwBuilder.Services.AddScoped<ClimateHub.DeviceGateway.Services.CommandEventConsumer>();
+        gwBuilder.Services.AddSingleton<ClimateHub.DeviceGateway.GatewayRuntimeState>();
         gwBuilder.Services.AddHostedService<ClimateHub.DeviceGateway.DeviceGatewayWorker>();
 
         GatewayHost = gwBuilder.Build();

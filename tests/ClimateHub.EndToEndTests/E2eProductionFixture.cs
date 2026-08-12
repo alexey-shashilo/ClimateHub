@@ -134,6 +134,7 @@ public class E2eProductionFixture : WebApplicationFactory<Program>, IAsyncLifeti
         builder.Services.AddEngineeringSystemsModule(PostgresConnectionString);
         builder.Services.AddScoped<ClimateHub.DeviceGateway.Services.TelemetryIngestionHandler>();
         builder.Services.AddScoped<ClimateHub.DeviceGateway.Services.CommandEventConsumer>();
+        builder.Services.AddSingleton<ClimateHub.DeviceGateway.GatewayRuntimeState>();
         builder.Services.AddHostedService<ClimateHub.DeviceGateway.DeviceGatewayWorker>();
 
         GatewayHost = builder.Build();

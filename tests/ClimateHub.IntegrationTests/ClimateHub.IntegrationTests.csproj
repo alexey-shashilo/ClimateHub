@@ -21,6 +21,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\tools\ClimateHub.Migrator\ClimateHub.Migrator.csproj" />
+    <ProjectReference Include="..\..\src\Modules\Needs\ClimateHub.Modules.Needs.Domain\ClimateHub.Modules.Needs.Domain.csproj" />
+    <ProjectReference Include="..\..\src\Modules\Needs\ClimateHub.Modules.Needs.Infrastructure\ClimateHub.Modules.Needs.Infrastructure.csproj" />
   </ItemGroup>
 
   <ItemGroup>
