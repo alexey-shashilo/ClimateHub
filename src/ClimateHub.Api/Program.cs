@@ -114,11 +114,11 @@ try
     var app = builder.Build();
 
     // Forwarded headers: the deployment sits behind a single Caddy reverse proxy. Caddy is the
-// only entry point that reaches Kestrel (the API container is not otherwise exposed), so the
-// chain has exactly one proxy hop. ForwardLimit=1 consumes only the nearest X-Forwarded-For
-// entry written by Caddy, giving the real client IP for the rate-limit partition key. If the
-// deployment ever exposes Kestrel directly, KnownProxies/KnownNetworks must be configured to
-// restrict which peers are trusted to supply forwarded headers.
+    // only entry point that reaches Kestrel (the API container is not otherwise exposed), so the
+    // chain has exactly one proxy hop. ForwardLimit=1 consumes only the nearest X-Forwarded-For
+    // entry written by Caddy, giving the real client IP for the rate-limit partition key. If the
+    // deployment ever exposes Kestrel directly, KnownProxies/KnownNetworks must be configured to
+    // restrict which peers are trusted to supply forwarded headers.
     app.UseForwardedHeaders(new ForwardedHeadersOptions
     {
         ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
