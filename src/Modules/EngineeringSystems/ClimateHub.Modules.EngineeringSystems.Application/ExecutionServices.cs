@@ -136,7 +136,7 @@ public class CommandPlanExecutor
                 Operation: step.Operation,
                 ParametersJson: parJson,
                 CreatedBy: "system:engineering-systems",
-                CorrelationId: null);
+                CorrelationId: plan.NeedId);
 
             try
             {
@@ -344,15 +344,15 @@ public class CommandPlanExecutor
             enabled = step.RequestedValue > 0
         });
 
-        var cmdReq = new CreateCommandRequestDto(
-            BuildingId: system.BuildingId.ToString(),
-            RoomId: roomId.ToString(),
-            DeviceId: step.DeviceId?.ToString() ?? string.Empty,
-            CapabilityCode: step.CapabilityCode,
-            Operation: step.Operation,
-            ParametersJson: parJson,
-            CreatedBy: "system:engineering-systems:hvac",
-            CorrelationId: null);
+var cmdReq = new CreateCommandRequestDto(
+                BuildingId: system.BuildingId.ToString(),
+                RoomId: roomId.ToString(),
+                DeviceId: step.DeviceId?.ToString() ?? string.Empty,
+                CapabilityCode: step.CapabilityCode,
+                Operation: step.Operation,
+                ParametersJson: parJson,
+                CreatedBy: "system:engineering-systems:hvac",
+                CorrelationId: plan.NeedId);
 
         try
         {

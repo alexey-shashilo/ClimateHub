@@ -44,6 +44,21 @@ public class InternalEventSubscriptionRegistrar : IHostedService
             }
         });
 
+        dispatcher.Subscribe("command.terminal", async (envelope, ct) =>
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var handler = scope.ServiceProvider.GetRequiredService<CommandTerminalEventHandlers>();
+            var terminal = ParseCommandTerminal(envelope);
+            if (terminal is null) return;
+
+            await handler.HandleCommandTerminalEventAsync(
+                ClimateHub.Modules.Commands.Domain.CommandId.From(terminal.CommandId),
+                terminal.Status,
+                terminal.NeedId,
+                terminal.BuildingId,
+                ct);
+        });
+
         _logger.LogInformation("Internal event subscriptions registered");
         return Task.CompletedTask;
     }
@@ -105,4 +120,47 @@ public class InternalEventSubscriptionRegistrar : IHostedService
             envelope.CorrelationId,
             envelope.CausationId);
     }
+
+    private static CommandTerminalEvent? ParseCommandTerminal(InternalEventEnvelope envelope)
+    {
+        if (string.IsNullOrWhiteSpace(envelope.Payload))
+            return null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(envelope.Payload);
+            var root = doc.RootElement;
+
+            if (!root.TryGetProperty("commandId", out var cmdEl)
+                || !Guid.TryParse(cmdEl.GetString(), out var cmdGuid))
+                return null;
+
+            var status = root.TryGetProperty("status", out var st)
+                ? st.GetString() : null;
+            if (string.IsNullOrWhiteSpace(status))
+                return null;
+
+            string? needId = null;
+            if (root.TryGetProperty("needId", out var n) && n.ValueKind == JsonValueKind.String)
+                needId = n.GetString();
+
+            Guid? buildingId = null;
+            if (root.TryGetProperty("buildingId", out var b) && Guid.TryParse(b.GetString(), out var bg))
+                buildingId = bg;
+
+            return new CommandTerminalEvent(
+                cmdGuid, status, needId, buildingId, envelope.CorrelationId);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 }
+
+public record CommandTerminalEvent(
+    Guid CommandId,
+    string Status,
+    string? NeedId,
+    Guid? BuildingId,
+    string? CorrelationId);

@@ -33,7 +33,20 @@ public class ClimateModuleService : IClimateModule
     {
         var parsedProfile = Enum.TryParse<StrategyProfile>(profile, true, out var p)
             ? p : StrategyProfile.Comfort;
-        var result = await _climatePlanner.CreatePlanAsync(roomId, parsedProfile, ct);
+        var result = await _climatePlanner.CreatePlanAsync(roomId, parsedProfile, null, ct);
+        return MapToDto(result);
+    }
+
+    /// <summary>
+    /// Orchestrates the full Need→ClimatePlan→Engineering→Command path (single production
+    /// execution entry point used both by Automatic Needs and the closed-loop E2E).
+    /// </summary>
+    public async Task<ClimatePlanResultDtoFull> PlanRoomAndExecuteAsync(RoomId roomId,
+        string needId, string profile = "Comfort", CancellationToken ct = default)
+    {
+        var parsedProfile = Enum.TryParse<StrategyProfile>(profile, true, out var p)
+            ? p : StrategyProfile.Comfort;
+        var result = await _climatePlanner.CreatePersistAndExecuteAsync(roomId, needId, parsedProfile, ct);
         return MapToDto(result);
     }
 

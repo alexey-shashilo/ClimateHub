@@ -1,5 +1,6 @@
 using System.Text.Json;
 using ClimateHub.Infrastructure.Events;
+using ClimateHub.Infrastructure.InternalEvents;
 using ClimateHub.Modules.Commands.Domain;
 using ClimateHub.Modules.Commands.Domain.Repositories;
 using ClimateHub.SharedKernel.Primitives;
@@ -83,13 +84,21 @@ public class CommandEventConsumer
             await cmdRepo.UpdateAsync(command, ct);
             await inboxRepo.MarkProcessedAsync("mqtt", envelope.MessageId, commandId, eventType, ct);
 
-            // Publish SSE event
+            // Publish the SSE event
             eventBus?.Publish(new EnvironmentUpdatedEvent
             {
                 RoomId = command.RoomId ?? SharedKernel.Primitives.RoomId.From(Guid.NewGuid()),
                 Timestamp = DateTimeOffset.UtcNow,
                 EventType = $"command.{command.Status.ToString().ToLowerInvariant()}"
             });
+
+            // Drive the closed loop: when a command reaches a terminal state, emit a durable
+            // internal event so the aggregator engines (Need/Climate/Engineering) can react —
+            // e.g. transition the Need to WaitingForEffect on success, block it on failure.
+            if (IsTerminalForNeed(command.Status))
+            {
+                await PublishCommandTerminalEventAsync(scope, command, ct);
+            }
         }
         catch (InvalidOperationException ex)
         {
@@ -117,6 +126,50 @@ public class CommandEventConsumer
             var errCode = envelope.Payload?.GetProperty("errorCode").GetString() ?? "EXECUTION_FAILED";
             var errMsg = envelope.Payload?.GetProperty("errorMessage").GetString() ?? "";
             command.CompleteWithFailure(errCode, errMsg);
+        }
+    }
+
+    private bool IsTerminalForNeed(CommandStatus status) =>
+        status is CommandStatus.Succeeded or CommandStatus.Failed
+            or CommandStatus.Cancelled or CommandStatus.TimedOut;
+
+    private async Task PublishCommandTerminalEventAsync(IServiceScope scope,
+        Command command, CancellationToken ct)
+    {
+        try
+        {
+            var outbox = scope.ServiceProvider.GetService<InternalEventOutboxRepository>();
+            if (outbox is null)
+            {
+                _logger.LogDebug("Internal-event outbox unavailable; skipping command.terminal publish for {CommandId}", command.Id);
+                return;
+            }
+
+            await outbox.CreateAsync(
+                eventType: "command.terminal",
+                aggregateType: "Command",
+                aggregateId: command.Id.Value.ToString(),
+                buildingId: command.BuildingId.Value,
+                roomId: command.RoomId?.Value,
+                payload: new
+                {
+                    commandId = command.Id.Value,
+                    buildingId = command.BuildingId.Value,
+                    roomId = command.RoomId?.Value,
+                    deviceId = command.DeviceId.Value,
+                    status = command.Status.ToString(),
+                    needId = command.CorrelationId,
+                    capabilityCode = command.CapabilityCode
+                },
+                headers: null,
+                correlationId: command.CorrelationId,
+                causationId: command.Id.Value.ToString("D"),
+                occurredAt: DateTimeOffset.UtcNow,
+                ct: ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to publish command.terminal for {CommandId}", command.Id);
         }
     }
 }

@@ -398,8 +398,8 @@ public class NeedEvaluationService
         try
         {
             _logger.LogInformation("Need {NeedId} forwarding to Climate Orchestrator", need.Id);
-            var climateResult = await _climateModule.PlanRoomAsync(
-                need.RoomId, "Comfort", ct);
+            var climateResult = await _climateModule.PlanRoomAndExecuteAsync(
+                need.RoomId, need.Id.ToString(), "Comfort", ct);
 
             if (climateResult.Plan?.SubPlans.Any(sp =>
                 sp.CapabilityCode == engCapCode && sp.Priority != "Blocked") == true)

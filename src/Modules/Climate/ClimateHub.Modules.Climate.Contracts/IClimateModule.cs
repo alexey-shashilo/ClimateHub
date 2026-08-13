@@ -83,6 +83,14 @@ public interface IClimateModule
     Task<ClimatePlanResultDtoFull> PlanRoomAsync(RoomId roomId,
         string profile = "Comfort", CancellationToken ct = default);
 
+    /// <summary>
+    /// Single orchestrating entry point for the automatic Need→Climate→Engineering path.
+    /// Creates, persists and executes a ClimatePlan for the room so that engineering
+    /// CommandPlans and Commands are produced, correlated to <paramref name="needId"/>.
+    /// </summary>
+    Task<ClimatePlanResultDtoFull> PlanRoomAndExecuteAsync(RoomId roomId,
+        string needId, string profile = "Comfort", CancellationToken ct = default);
+
     Task<ClimateGoalDto> GetGoalForRoomAsync(RoomId roomId,
         CancellationToken ct = default);
 

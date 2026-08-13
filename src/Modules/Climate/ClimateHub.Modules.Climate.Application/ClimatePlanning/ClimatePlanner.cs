@@ -6,6 +6,7 @@ using ClimateHub.Modules.Climate.Application.Prioritization;
 using ClimateHub.Modules.Climate.Domain;
 using ClimateHub.Modules.Climate.Domain.ClimateGoals;
 using ClimateHub.Modules.Climate.Domain.ClimatePlans;
+using ClimateHub.Modules.Climate.Domain.Repositories;
 using ClimateHub.Modules.EngineeringSystems.Contracts;
 using ClimateHub.SharedKernel.Primitives;
 
@@ -21,6 +22,7 @@ public class ClimatePlanner
     private readonly ClimateExecutionCoordinator _executionCoordinator;
     private readonly IEngineeringSystemsModule _engineeringSystems;
     private readonly ClimateDependencyGraphValidator _graphValidator;
+    private readonly IClimatePlanRepository _planRepo;
 
     public ClimatePlanner(
         GoalPlanner goalPlanner,
@@ -28,7 +30,8 @@ public class ClimatePlanner
         PriorityEngine priorityEngine,
         ClimateExecutionCoordinator executionCoordinator,
         IEngineeringSystemsModule engineeringSystems,
-        ClimateDependencyGraphValidator graphValidator)
+        ClimateDependencyGraphValidator graphValidator,
+        IClimatePlanRepository planRepo)
     {
         _goalPlanner = goalPlanner;
         _conflictResolver = conflictResolver;
@@ -36,16 +39,19 @@ public class ClimatePlanner
         _executionCoordinator = executionCoordinator;
         _engineeringSystems = engineeringSystems;
         _graphValidator = graphValidator;
+        _planRepo = planRepo;
     }
 
     public async Task<ClimatePlanResult> CreatePlanAsync(
         RoomId roomId, StrategyProfile profile,
-        CancellationToken ct = default)
+        string? needId = null, CancellationToken ct = default)
     {
         var goal = await _goalPlanner.CreateOrUpdateGoalAsync(roomId, profile, ct);
 
         var plan = ClimatePlan.Create(goal.Id, goal.BuildingId,
-            goal.RoomId, profile);
+            goal.RoomId, profile,
+            planningReason: needId is null ? null : $"need:{needId}",
+            correlationId: needId);
 
         // Determine what capabilities are needed based on goal satisfaction
         var requestedCapabilities = new List<string>();
@@ -129,5 +135,48 @@ public class ClimatePlanner
             plan.Fail("CLIMATE_PLAN_EXECUTION_FAILED", "All engineering sub-plans failed");
 
         return new ClimatePlanResult(plan, null);
+    }
+
+    /// <summary>
+    /// Single production orchestration entry point: create the ClimatePlan for a room,
+    /// persist it, and drive it through engineering execution so that Commands are produced.
+    /// The <paramref name="needId"/> is threaded through so the resulting CommandPlan and
+    /// Commands are correlated back to the originating Need.
+    /// </summary>
+    public async Task<ClimatePlanResult> CreatePersistAndExecuteAsync(
+        RoomId roomId, string? needId, StrategyProfile profile,
+        CancellationToken ct = default)
+    {
+        // Reuse an active plan for the room, if one still exists, to guarantee idempotency.
+        var existing = await _planRepo.GetActiveByRoomAsync(roomId, ct);
+        if (existing is not null && (existing.Status is ClimatePlanStatus.Planning
+                or ClimatePlanStatus.Planned or ClimatePlanStatus.ReservingResources
+                or ClimatePlanStatus.Ready or ClimatePlanStatus.Executing
+                or ClimatePlanStatus.WaitingForEffect))
+        {
+            // If already executing/WaitingForEffect there is nothing to do; return as is.
+            return new ClimatePlanResult(existing, null);
+        }
+
+        var result = await CreatePlanAsync(roomId, profile, needId, ct);
+        var plan = result.Plan;
+
+        if (plan.Status is ClimatePlanStatus.Blocked or ClimatePlanStatus.Failed)
+        {
+            await _planRepo.AddAsync(plan, ct);
+            return result;
+        }
+
+        // Persist before executing so durable state survives any downstream failure/restart.
+        await _planRepo.AddAsync(plan, ct);
+
+        if (plan.SubPlans.Count > 0)
+        {
+            var executed = await ExecutePlanAsync(plan, roomId, ct);
+            await _planRepo.UpdateAsync(plan, ct);
+            return executed;
+        }
+
+        return result;
     }
 }

@@ -1,3 +1,4 @@
+using ClimateHub.Modules.Commands.Contracts;
 using ClimateHub.Modules.Commands.Domain;
 using ClimateHub.Modules.Commands.Domain.Repositories;
 using NeedsDomain = ClimateHub.Modules.Needs.Domain;
@@ -18,7 +19,8 @@ public class CommandTerminalEventHandlers
         _logger = logger;
     }
 
-    public async Task HandleCommandTerminalEventAsync(CommandId commandId, CommandStatus terminalStatus, CancellationToken ct = default)
+    public async Task HandleCommandTerminalEventAsync(CommandId commandId, string terminalStatus,
+        string? needId = null, Guid? buildingId = null, CancellationToken ct = default)
     {
         try
         {
@@ -26,16 +28,43 @@ public class CommandTerminalEventHandlers
             var needRepo = scope.ServiceProvider.GetRequiredService<NeedsDomainRepos.INeedRepository>();
             var evalService = scope.ServiceProvider.GetRequiredService<NeedEvaluationService>();
 
-            // Find the need that owns this command
-            var activeNeeds = await needRepo.GetActiveAsync(ct);
-            var needDto = activeNeeds.FirstOrDefault(n => n.ActiveCommandId == new NeedsDomain.CommandId(commandId.Value));
-            if (needDto is null)
+            var status = Enum.Parse<CommandStatus>(terminalStatus, ignoreCase: true);
+
+            // Find the need that owns this command. Prefer the explicit NeedId carried by the
+            // command's correlation; fall back to scanning active needs by ActiveCommandId.
+            NeedsDomain.Need? need = null;
+            if (Guid.TryParse(needId, out var needGuid))
+            {
+                need = await needRepo.GetByIdAsync(NeedsDomain.NeedId.From(needGuid), ct);
+            }
+
+            if (need is null)
+            {
+                var activeNeeds = await needRepo.GetActiveAsync(ct);
+                var match = activeNeeds.FirstOrDefault(n => n.ActiveCommandId == new NeedsDomain.CommandId(commandId.Value));
+                if (match is null)
+                {
+                    _logger.LogDebug("No active need found for command {CommandId}", commandId);
+                    return;
+                }
+                need = await needRepo.GetByIdAsync(match.Id, ct);
+            }
+
+            if (need is null)
             {
                 _logger.LogDebug("No active need found for command {CommandId}", commandId);
                 return;
             }
 
-            var trigger = terminalStatus switch
+            // Bind the command if the need isn't yet tracking it (automatic orchestration binds
+            // lazily from the command.terminal event).
+            if (need.ActiveCommandId is null)
+            {
+                need.MarkExecuting(new NeedsDomain.CommandId(commandId.Value));
+                await needRepo.UpdateAsync(need, ct);
+            }
+
+            var trigger = status switch
             {
                 CommandStatus.Succeeded => NeedsDomain.NeedEvaluationTrigger.CommandSucceeded,
                 CommandStatus.Failed => NeedsDomain.NeedEvaluationTrigger.CommandFailed,
@@ -45,8 +74,8 @@ public class CommandTerminalEventHandlers
                 _ => NeedsDomain.NeedEvaluationTrigger.PeriodicReconciliation
             };
 
-            await evalService.HandleCommandTerminalEventAsync(needDto.Id, new NeedsDomain.CommandId(commandId.Value),
-                terminalStatus.ToString(), trigger, ct: ct);
+            await evalService.HandleCommandTerminalEventAsync(need.Id, new NeedsDomain.CommandId(commandId.Value),
+                status.ToString(), trigger, ct: ct);
         }
         catch (Exception ex)
         {

@@ -33,9 +33,13 @@ public class ClimateExecutionCoordinator
 
         foreach (var subPlan in orderedPlans)
         {
+            // The NeedId is derived from the plan's correlation (threaded from the originating
+            // Need during orchestration) and used to correlate the created CommandPlan.
+            var needId = ExtractNeedId(plan);
+
             var request = new EngineeringCapabilityRequestDto(
                 EngineeringCapabilityRequestId.New(),
-                plan.Id.ToString(),
+                needId,
                 plan.BuildingId,
                 roomId,
                 subPlan.EngineeringCapabilityCode,
@@ -83,5 +87,14 @@ public class ClimateExecutionCoordinator
         }
 
         return results;
+    }
+
+    private static string ExtractNeedId(ClimatePlan plan)
+    {
+        if (plan.CorrelationId is not null)
+            return plan.CorrelationId;
+        if (plan.PlanningReason is not null && plan.PlanningReason.StartsWith("need:", StringComparison.Ordinal))
+            return plan.PlanningReason["need:".Length..];
+        return plan.Id.ToString();
     }
 }
