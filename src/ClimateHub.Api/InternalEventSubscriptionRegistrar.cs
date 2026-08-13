@@ -69,10 +69,17 @@ public class InternalEventSubscriptionRegistrar : IHostedService
     {
         if (envelope.RoomId is null) return null;
 
-        var buildingId = envelope.BuildingId.HasValue ? BuildingId.From(envelope.BuildingId.Value) : BuildingId.From(Guid.Empty);
+        // The building identity is taken from the durable envelope (the gateway always stamps it
+        // from the MQTT topic). Null when genuinely absent — Guid.Empty is never used as a
+        // sentinel for a building-scoped event.
+        BuildingId? buildingId = envelope.BuildingId.HasValue
+            ? BuildingId.From(envelope.BuildingId.Value)
+            : null;
+
         var changed = new List<string>();
         var measuredAt = envelope.OccurredAt;
         var receivedAt = envelope.OccurredAt;
+        DeviceId? sourceDeviceId = null;
 
         if (!string.IsNullOrWhiteSpace(envelope.Payload))
         {
@@ -101,6 +108,10 @@ public class InternalEventSubscriptionRegistrar : IHostedService
                 if (doc.RootElement.TryGetProperty("received_at", out var rs) &&
                     DateTimeOffset.TryParse(rs.GetString(), out var parsedRs))
                     receivedAt = parsedRs;
+                if (doc.RootElement.TryGetProperty("sourceDeviceId", out var sd)
+                    && sd.ValueKind == JsonValueKind.String
+                    && Guid.TryParse(sd.GetString(), out var sdGuid))
+                    sourceDeviceId = DeviceId.From(sdGuid);
             }
             catch (JsonException)
             {
@@ -115,7 +126,7 @@ public class InternalEventSubscriptionRegistrar : IHostedService
             changed,
             measuredAt,
             receivedAt,
-            DeviceId.From(Guid.Empty),
+            sourceDeviceId,
             envelope.OccurredAt,
             envelope.CorrelationId,
             envelope.CausationId);
