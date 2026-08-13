@@ -22,7 +22,7 @@ public static class AuthEndpoints
             {
                 return Results.Problem(statusCode: 401, detail: "Invalid credentials");
             }
-        }).AllowAnonymous();
+        }).AllowAnonymous().RequireRateLimiting(RateLimitingPolicies.AuthPolicy);
 
         g.MapPost("/refresh", async (RefreshRequest request, IAuthService authService, CancellationToken ct) =>
         {
@@ -35,7 +35,7 @@ public static class AuthEndpoints
             {
                 return Results.Problem(statusCode: 401, detail: "Invalid or expired refresh token");
             }
-        }).AllowAnonymous();
+        }).AllowAnonymous().RequireRateLimiting(RateLimitingPolicies.AuthPolicy);
 
         g.MapPost("/revoke", async (RevokeRequest request, IAuthService authService, HttpContext httpContext, CancellationToken ct) =>
         {

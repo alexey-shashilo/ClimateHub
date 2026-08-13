@@ -69,7 +69,7 @@ public static class SseEndpoints
             finally { eventBus.OnUpdate -= OnUpdated; }
 
             return Results.Empty;
-        }).RequireBuildingAccess("roomId");
+        }).RequireBuildingAccess("roomId").RequireRateLimiting(RateLimitingPolicies.SsePolicy);
 
         app.MapGet("/api/v1/events/all", async (
             ClimateHub.Infrastructure.Events.EnvironmentEventBus eventBus,
@@ -125,6 +125,6 @@ public static class SseEndpoints
             finally { eventBus.OnUpdate -= OnUpdated; }
 
             return Results.Empty;
-        }).RequirePermission("sse_subscribe");
+        }).RequirePermission("sse_subscribe").RequireRateLimiting(RateLimitingPolicies.SsePolicy);
     }
 }

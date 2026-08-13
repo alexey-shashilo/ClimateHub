@@ -35,7 +35,7 @@ public static class CommandEndpoints
             catch (KeyNotFoundException ex) { return Results.Problem(statusCode: 404, detail: ex.Message); }
             catch (InvalidOperationException ex) { return Results.Problem(statusCode: 400, detail: ex.Message); }
             catch (ArgumentException ex) { return Results.Problem(statusCode: 400, detail: ex.Message); }
-        }).RequirePermission("command_create");
+        }).RequirePermission("command_create").RequireRateLimiting(RateLimitingPolicies.CommandPolicy);
 
         g.MapGet("/", async (ClimateHub.Modules.Commands.Domain.Repositories.ICommandRepository repo, CancellationToken ct) =>
         {
@@ -74,7 +74,7 @@ public static class CommandEndpoints
             }
             catch (KeyNotFoundException ex) { return Results.Problem(statusCode: 404, detail: ex.Message); }
             catch (InvalidOperationException ex) { return Results.Problem(statusCode: 400, detail: ex.Message); }
-        }).RequireCommandAccess().RequirePermission("command_cancel");
+        }).RequireCommandAccess().RequirePermission("command_cancel").RequireRateLimiting(RateLimitingPolicies.CommandPolicy);
     }
 
     public static void MapDeviceCommandEndpoints(this WebApplication app)

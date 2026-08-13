@@ -34,7 +34,7 @@ public static class OpenApiDeviceEndpoints
             var handler = ctx.RequestServices.GetRequiredService<RegisterDeviceHandler>();
             var result = await handler.HandleAsync(command, ct);
             return Results.Created($"/api/v1/devices/{result.Id}", result with { Id = result.Id.ToString() });
-        }).RequirePermission("device_register");
+        }).RequirePermission("device_register").RequireRateLimiting(RateLimitingPolicies.CommandPolicy);
 
         dg.MapPost("/{deviceId}/assignments", async (
             string deviceId, HttpContext ctx, CancellationToken ct) =>
