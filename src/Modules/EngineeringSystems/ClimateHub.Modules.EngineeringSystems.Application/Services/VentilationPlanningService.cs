@@ -34,9 +34,13 @@ public class VentilationPlanningService : IVentilationPlanningService
     {
         var config = system.VentilationConfiguration;
         if (config is null)
+        {
+            Console.WriteLine($"PV-DIAG: ventilation config null sys={system.Id} type={system.SystemType}");
             return new CapabilityPlanResultDto(null, false,
                 EngineeringErrors.VentilationConfigurationInvalid,
                 "Ventilation system is not configured");
+        }
+        Console.WriteLine($"PV-DIAG: config present sys={system.Id} mode={config.SystemMode} designSupply={config.DesignSupplyAirflow}");
 
         var parameters = await _envReader.GetParametersAsync(request.RoomId, ct);
         var co2Param = parameters.FirstOrDefault(p => p.Parameter == "co2");
@@ -68,8 +72,12 @@ public class VentilationPlanningService : IVentilationPlanningService
             demands, config, system, outdoorTemp, indoorTemp, null);
 
         if (!strategyResult.IsSuccess)
+        {
+            Console.WriteLine($"PV-DIAG: strategy failed code={strategyResult.FailureCode} reason={strategyResult.FailureReason}");
             return new CapabilityPlanResultDto(null, false,
                 strategyResult.FailureCode, strategyResult.FailureReason);
+        }
+        Console.WriteLine($"PV-DIAG: strategy ok totalSupply={strategyResult.Plan!.TotalSupplyAirflow} totalExhaust={strategyResult.Plan!.TotalExhaustAirflow} steps={strategyResult.Plan!.Steps.Count}");
 
         var hvacPlan = strategyResult.Plan!;
         var totalAirflow = hvacPlan.TotalSupplyAirflow;
@@ -85,8 +93,10 @@ public class VentilationPlanningService : IVentilationPlanningService
             idempotencyKey: request.IdempotencyKey, expiresAt: request.ExpiresAt);
 
         await _planRepo.AddAsync(commandPlan, ct);
+        Console.WriteLine($"PV-DIAG: commandPlan persisted id={commandPlan.Id} status={commandPlan.Status}");
 
         var execResult = await _executor.ExecuteHvacPlanAsync(commandPlan, request.RoomId, system, hvacPlan, ct);
+        Console.WriteLine($"PV-DIAG: execResult success={execResult.Success} failure={execResult.FailureCode} planStatus={commandPlan.Status}");
 
         return new CapabilityPlanResultDto(
             new CommandPlanIdDto(commandPlan.Id),

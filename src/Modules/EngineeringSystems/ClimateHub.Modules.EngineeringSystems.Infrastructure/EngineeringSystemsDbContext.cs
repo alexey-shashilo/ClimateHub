@@ -446,7 +446,13 @@ public class EngineeringSystemRepository(EngineeringSystemsDbContext ctx) : IEng
         foreach (var res in resources)
         {
             if (system.GetResource(res.Code) is null)
-                system.AddResource(new EngineeringResource(res.Code, res.Maximum, res.Unit, res.Priority));
+            {
+                var restored = new EngineeringResource(res.Code, res.Maximum, res.Unit, res.Priority);
+                // Preserve the persisted allocation state (Available = Max - Reserved - Used).
+                restored.Reserve(res.Reserved + res.Used);
+                restored.Allocate(res.Used);
+                system.AddResource(restored);
+            }
         }
     }
 
@@ -511,6 +517,21 @@ public class EngineeringSystemRepository(EngineeringSystemsDbContext ctx) : IEng
     public async Task UpdateAsync(EngineeringSystem system, CancellationToken ct = default)
     {
         ctx.EngineeringSystems.Update(system);
+
+        // Engineering resources are standalone rows (not EF navigations on the aggregate), so a
+        // plain entity update would silently drop Reserved/Used changes. Persist the allocation
+        // state explicitly so reservations survive across requests/restarts.
+        foreach (var res in system.Resources)
+        {
+            await ctx.Set<EngineeringResource>()
+                .Where(r => r.EngineeringSystemId == system.Id && r.Code == res.Code)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(r => r.Reserved, res.Reserved)
+                    .SetProperty(r => r.Used, res.Used)
+                    .SetProperty(r => r.Available, res.Available)
+                    .SetProperty(r => r.Priority, res.Priority), ct);
+        }
+
         await ctx.SaveChangesAsync(ct);
     }
 

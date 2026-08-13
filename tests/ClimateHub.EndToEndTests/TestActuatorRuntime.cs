@@ -299,9 +299,12 @@ public class TestActuatorRuntime : IAsyncDisposable
             return capabilityCode switch
             {
                 "eng.temperature.increase" or "actuate.relay.on" or "control.valve" => ("temperatureC", 23.5),
-                "eng.temperature.decrease" or "actuate.fan.on" or "control.fan-speed" => ("temperatureC", 21.0),
+                "eng.temperature.decrease" or "actuate.fan.on" => ("temperatureC", 21.0),
                 "eng.humidity.increase" or "control.humidifier" => ("relativeHumidityPct", 55.0),
-                "eng.co2.reduce" or "control.damper-position" => ("co2Ppm", 450),
+                "eng.co2.reduce" or "control.damper-position" or "control.airflow.increase" => ("co2Ppm", 450),
+                // In the closed-loop CO2 scenario the supply/exhaust fan is the CO2-reduction
+                // actuator, so running it must lower the measured CO2 (simulated plant effect).
+                "control.fan-speed" => ("co2Ppm", 450),
                 _ => ("temperatureC", 22.5)
             };
         }

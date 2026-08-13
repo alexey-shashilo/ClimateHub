@@ -220,10 +220,29 @@ public class ProductionE2EScenarios : IClassFixture<E2eProductionFixture>
         if (json is null) return new();
         var j = json.Value;
         var d = new Dictionary<string, double?>();
-        foreach (var p in j.EnumerateObject())
-            d[p.Name] = p.Value.ValueKind == JsonValueKind.Number ? p.Value.GetDouble() : null;
+
+        // The environment endpoint returns parameters nested under "parameters",
+        // each with a ".value". Map them to the flat keys the assertions use.
+        if (j.TryGetProperty("parameters", out var ps) && ps.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var p in ps.EnumerateObject())
+            {
+                if (p.Value.ValueKind == JsonValueKind.Object && p.Value.TryGetProperty("value", out var v))
+                    d[ToEnvKey(p.Name)] = v.ValueKind == JsonValueKind.Number ? v.GetDouble() : null;
+            }
+        }
+
         return d;
     }
+
+    private static string ToEnvKey(string paramName) => paramName switch
+    {
+        "temperature" => "temperatureC",
+        "relativeHumidity" => "relativeHumidityPct",
+        "co2" => "co2Ppm",
+        "illuminance" => "illuminance",
+        _ => paramName
+    };
 
     private async Task<bool> GetEnvCo2Below(string roomId, double threshold)
     {

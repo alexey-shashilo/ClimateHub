@@ -18,6 +18,7 @@ public class EngineeringSystemsModuleService : IEngineeringSystemsModule
     private readonly IHumidificationPlanningService _humidificationPlanning;
     private readonly ILightingPlanningService _lightingPlanning;
     private readonly IStandardEngineeringPlanningService _standardPlanning;
+    private readonly CommandPlanExecutor _commandPlanExecutor;
 
     public EngineeringSystemsModuleService(
         IEngineeringSystemRepository systemRepo,
@@ -29,7 +30,8 @@ public class EngineeringSystemsModuleService : IEngineeringSystemsModule
         IThermalPlanningService thermalPlanning,
         IHumidificationPlanningService humidificationPlanning,
         ILightingPlanningService lightingPlanning,
-        IStandardEngineeringPlanningService standardPlanning)
+        IStandardEngineeringPlanningService standardPlanning,
+        CommandPlanExecutor commandPlanExecutor)
     {
         _systemRepo = systemRepo;
         _planRepo = planRepo;
@@ -41,6 +43,7 @@ public class EngineeringSystemsModuleService : IEngineeringSystemsModule
         _humidificationPlanning = humidificationPlanning;
         _lightingPlanning = lightingPlanning;
         _standardPlanning = standardPlanning;
+        _commandPlanExecutor = commandPlanExecutor;
     }
 
     public async Task<CapabilityPlanResultDto> PlanAsync(
@@ -90,5 +93,23 @@ public class EngineeringSystemsModuleService : IEngineeringSystemsModule
         await _planRepo.UpdateAsync(plan, cancellationToken);
         await _resourceManager.ReleaseAsync(plan, cancellationToken);
         return new CancelCommandPlanResultDto(true, null);
+    }
+
+    public async Task NotifyCommandTerminalAsync(Guid commandId, Guid deviceId, string commandStatus,
+        CancellationToken cancellationToken = default)
+    {
+        // Find the active CommandPlan owning a step that targeted this device, then advance that
+        // step. The executor advances the aggregate and releases reserved resources when the
+        // plan completes — so a succeeded physical command frees the airflow reservation.
+        var active = await _planRepo.GetActiveAsync(cancellationToken);
+        foreach (var plan in active)
+        {
+            var step = plan.Steps.FirstOrDefault(s => s.DeviceId == deviceId);
+            if (step is null) continue;
+
+            await _commandPlanExecutor.HandleCommandTerminalEventAsync(
+                plan, step.Id, commandStatus, cancellationToken);
+            return;
+        }
     }
 }

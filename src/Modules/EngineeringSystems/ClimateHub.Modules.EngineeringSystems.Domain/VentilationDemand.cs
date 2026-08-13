@@ -134,7 +134,12 @@ public class VentilationDemandPlan
     }
 
     public void SetResult(AllocationResult result) { Result = result; }
-    public void AddAllocation(RoomAirflowAllocation allocation) { Allocations.Add(allocation); }
+    public void AddAllocation(RoomAirflowAllocation allocation)
+    {
+        Allocations.Add(allocation);
+        TotalAllocatedSupplyAirflow += allocation.AllocatedSupplyAirflow;
+        TotalAllocatedExhaustAirflow += allocation.AllocatedExhaustAirflow;
+    }
     public void SetBalance(BalancedAirflowPlan balance) { BalancePlan = balance; }
 }
 

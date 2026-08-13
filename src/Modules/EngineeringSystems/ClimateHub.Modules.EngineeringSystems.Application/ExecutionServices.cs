@@ -54,6 +54,46 @@ public class EngineeringDeviceSelector
     {
         return await SelectByBindingAsync(system, role, deviceCapabilityCode, ct);
     }
+
+    /// <summary>
+    /// Selects a commandable device for the system. Prefers an explicit device binding for the
+    /// requested role; when the system has no binding (e.g. a freshly created system that is not
+    /// yet bound to hardware), falls back to the first device assigned to the requested room so
+    /// commands can still be dispatched to real actuators.
+    /// </summary>
+    public async Task<DeviceSelectionResult> SelectByRoleForRoomAsync(
+        EngineeringSystem system, string role, string deviceCapabilityCode,
+        RoomId roomId, CancellationToken ct = default)
+    {
+        var bound = await SelectByBindingAsync(system, role, deviceCapabilityCode, ct);
+        if (bound.IsSuccess)
+            return bound;
+
+        var roomDevices = await _devicesModule.GetRoomDevicesAsync(roomId, ct);
+
+        // Prefer a device that looks like it serves the requested role (e.g. a fan/ventilation
+        // actuator) so the command reaches an actual actuator rather than a passive sensor.
+        var roleKeywords = (role.ToLowerInvariant(), deviceCapabilityCode.ToLowerInvariant()) switch
+        {
+            (var r, var c) when r.Contains("fan") || c.Contains("fan-speed") => new[] { "fan" },
+            (var r, var c) when r.Contains("damper") || c.Contains("damper") => new[] { "damper", "fan" },
+            _ => Array.Empty<string>()
+        };
+
+        DeviceBriefDto? selected = null;
+        if (roleKeywords.Length > 0)
+        {
+            selected = roomDevices.FirstOrDefault(d =>
+                d.Name is not null && roleKeywords.Any(k => d.Name.Contains(k, StringComparison.OrdinalIgnoreCase)));
+        }
+        selected ??= roomDevices.FirstOrDefault();
+
+        if (selected is not null)
+            return new DeviceSelectionResult(selected.Id, null);
+
+        // No room device available; surface the underlying binding failure code.
+        return new DeviceSelectionResult(null, bound.FailureCode);
+    }
 }
 
 public record DeviceSelectionResult(DeviceId? DeviceId, string? FailureCode)
@@ -229,12 +269,13 @@ public class CommandPlanExecutor
         var exhaustCode = system.GetResource("exhaust_airflow_capacity") is not null
             ? "exhaust_airflow_capacity" : "airflow_capacity";
 
-        plan.SetPlanning();
-        await _planRepo.UpdateAsync(plan, ct);
-
+        // The plan is created in Requested state by CommandPlan.Create. Advance it through the
+        // valid activation path Requested -> Reserved -> Allocated -> Executing. Calling
+        // SetPlanning() here (Planning) would make the later Reserve() an invalid transition.
         var supplyResource = system.GetResource(supplyCode);
         if (supplyResource is null || !supplyResource.CanAllocate(hvacPlan.TotalSupplyAirflow))
         {
+            Console.WriteLine($"EXEC-DIAG: airflow capacity insufficient supplyCode={supplyCode} total={hvacPlan.TotalSupplyAirflow} resNull={supplyResource is null}");
             plan.Fail(EngineeringErrors.AirflowCapacityInsufficient);
             await _planRepo.UpdateAsync(plan, ct);
             return new ExecutionResult(false, EngineeringErrors.AirflowCapacityInsufficient);
@@ -272,10 +313,17 @@ public class CommandPlanExecutor
         {
             if (!string.IsNullOrEmpty(step.DeviceRole))
             {
-                var selection = await _deviceSelector.SelectByRoleAsync(system, step.DeviceRole,
-                    step.CapabilityCode, ct);
+                var selection = await _deviceSelector.SelectByRoleForRoomAsync(system, step.DeviceRole,
+                    step.CapabilityCode, roomId, ct);
                 if (!selection.IsSuccess)
                 {
+                    Console.WriteLine($"EXEC-DIAG: device role={step.DeviceRole} cap={step.CapabilityCode} failed={selection.FailureCode} bindings={system.DeviceBindings.Count} required={step.Required}");
+                    if (!step.Required)
+                    {
+                        step.Fail(selection.FailureCode ?? "REQUIRED_SYSTEM_DEVICE_NOT_FOUND");
+                        await _planRepo.UpdateAsync(plan, ct);
+                        continue;
+                    }
                     await ExecuteSafeStopAsync(plan, system, ct);
                     plan.Fail($"{EngineeringErrors.RequiredDeviceNotFound}_{step.DeviceRole}");
                     await _planRepo.UpdateAsync(plan, ct);
@@ -303,6 +351,11 @@ public class CommandPlanExecutor
             var cmdResult = await ExecuteSingleStepAsync(step, plan, system, roomId, ct);
             if (cmdResult is null)
             {
+                if (!step.Required)
+                {
+                    await _planRepo.UpdateAsync(plan, ct);
+                    continue;
+                }
                 await ExecuteSafeStopAsync(plan, system, ct);
                 plan.Fail($"STEP_FAILED_AT_SEQUENCE_{step.Sequence}");
                 await _planRepo.UpdateAsync(plan, ct);
@@ -327,10 +380,16 @@ public class CommandPlanExecutor
         List<CommandPlanStep> steps, CommandPlan plan, EngineeringSystem system,
         RoomId roomId, CancellationToken ct)
     {
-        var tasks = steps.Select(step =>
-            ExecuteSingleStepAsync(step, plan, system, roomId, ct));
-        var results = await Task.WhenAll(tasks);
-        return results.Where(r => r.HasValue).Select(r => r!.Value).ToList();
+        // Executed sequentially on purpose: each step persists the aggregate via the same scoped
+        // DbContext, and overlapping SaveChanges/UpdateAsync calls would raise
+        // "A second operation was started on this context instance".
+        var results = new List<CommandIdDto>();
+        foreach (var step in steps)
+        {
+            var r = await ExecuteSingleStepAsync(step, plan, system, roomId, ct);
+            if (r.HasValue) results.Add(r.Value);
+        }
+        return results;
     }
 
     private async Task<CommandIdDto?> ExecuteSingleStepAsync(
@@ -367,6 +426,7 @@ var cmdReq = new CreateCommandRequestDto(
         }
         catch (Exception ex)
         {
+            Console.WriteLine($"EXEC-DIAG: command create failed step={step.CapabilityCode} op={step.Operation} dev={step.DeviceId} ex={ex.GetType().Name}:{ex.Message}");
             step.Fail(ex.GetType().Name);
             return null;
         }

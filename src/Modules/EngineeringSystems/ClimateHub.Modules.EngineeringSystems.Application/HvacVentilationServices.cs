@@ -34,12 +34,14 @@ public class VentilationDemandAggregator
 
         if (activeDemands.Count == 0)
         {
+            Console.WriteLine($"AGG-DIAG: no active demands");
             plan.SetResult(AllocationResult.FullyAllocated);
             return plan;
         }
 
         var totalRequested = activeDemands.Sum(d => d.PreferredAirflow);
         var totalMinRequired = activeDemands.Sum(d => d.MinimumAirflow);
+        Console.WriteLine($"AGG-DIAG: demands={activeDemands.Count} totalRequested={totalRequested} minRequired={totalMinRequired} availSupply={availableSupply} availExhaust={availableExhaust} sev={activeDemands.First().Severity} pref={activeDemands.First().PreferredAirflow} max={activeDemands.First().MaximumAirflow}");
 
         if (totalMinRequired > Math.Min(availableSupply, availableExhaust))
         {

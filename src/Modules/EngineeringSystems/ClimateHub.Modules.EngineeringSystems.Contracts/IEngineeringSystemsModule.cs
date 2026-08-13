@@ -71,4 +71,12 @@ public interface IEngineeringSystemsModule
     Task<CancelCommandPlanResultDto> CancelCommandPlanAsync(
         CommandPlanIdDto commandPlanId,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Notifies the engineering orchestrator that the physical Command for
+    /// <paramref name="deviceId"/> reached a terminal state. On success the owning CommandPlan
+    /// is advanced and its reserved engineering resources are released.
+    /// </summary>
+    Task NotifyCommandTerminalAsync(Guid commandId, Guid deviceId, string commandStatus,
+        CancellationToken cancellationToken = default);
 }
