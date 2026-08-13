@@ -256,6 +256,10 @@ public class CommandPlanExecutor
             plan.AddResourceAllocation(exhaustCode, hvacPlan.TotalExhaustAirflow);
         }
 
+        // Advance the plan through the valid lifecycle: Requested -> Reserved -> Allocated.
+        // Without Reserve() the subsequent Allocate() would be an invalid transition and the
+        // plan would never reach Executing, so no command would ever be dispatched.
+        plan.Reserve();
         plan.Allocate();
         await _systemRepo.UpdateAsync(system, ct);
         await _planRepo.UpdateAsync(plan, ct);

@@ -106,6 +106,10 @@ public class ClimatePlanner
             plan.AddSubPlan(new EngineeringSubPlan(blocked, 0, "Blocked", 99));
         }
 
+        plan.SetPlanning();
+        plan.SetPlanned();
+        plan.SetReservingResources();
+        plan.SetReady();
         plan.Start();
 
         // Enforce dependency graph validation before returning the plan

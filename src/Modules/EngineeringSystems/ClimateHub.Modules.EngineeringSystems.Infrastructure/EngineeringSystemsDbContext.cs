@@ -425,9 +425,29 @@ public class EngineeringSystemRepository(EngineeringSystemsDbContext ctx) : IEng
             .Include(x => x.ThermalConfiguration)
             .FirstOrDefaultAsync(x => x.Id == id, ct);
         if (system is null) return null;
-        await ctx.Entry(system).Collection(s => ctx.Set<SystemCapability>().Where(c => c.EngineeringSystemId == system.Id).ToList()).LoadAsync(ct);
-        await ctx.Entry(system).Collection(s => ctx.Set<EngineeringResource>().Where(r => r.EngineeringSystemId == system.Id).ToList()).LoadAsync(ct);
+        await LoadCollectionsAsync(system, ct);
         return system;
+    }
+
+    private async Task LoadCollectionsAsync(EngineeringSystem system, CancellationToken ct)
+    {
+        // Capabilities and Resources are deliberately not mapped as EF navigations on the
+        // aggregate (they are persisted as standalone rows keyed by EngineeringSystemId), so
+        // they must be reloaded explicitly and re-attached to the in-memory aggregate.
+        foreach (var cap in await ctx.Set<SystemCapability>()
+                     .Where(c => c.EngineeringSystemId == system.Id).ToListAsync(ct))
+        {
+            if (!system.HasCapability(cap.Code))
+                system.AddCapability(new SystemCapability(cap.Code, cap.DataType, cap.Unit, cap.Minimum, cap.Maximum, cap.SupportsModulation));
+        }
+
+        var resources = await ctx.Set<EngineeringResource>()
+            .Where(r => r.EngineeringSystemId == system.Id).ToListAsync(ct);
+        foreach (var res in resources)
+        {
+            if (system.GetResource(res.Code) is null)
+                system.AddResource(new EngineeringResource(res.Code, res.Maximum, res.Unit, res.Priority));
+        }
     }
 
     public async Task<IReadOnlyCollection<EngineeringSystem>> GetByBuildingAsync(BuildingId buildingId, CancellationToken ct = default)
@@ -443,11 +463,15 @@ public class EngineeringSystemRepository(EngineeringSystemsDbContext ctx) : IEng
             .ToListAsync(ct);
 
     public async Task<IReadOnlyCollection<EngineeringSystem>> GetByCapabilityAsync(string capabilityCode, CancellationToken ct = default)
-        => await ctx.EngineeringSystems
+    {
+        var systems = await ctx.EngineeringSystems
             .Include(x => x.VentilationConfiguration)
             .Include(x => x.ThermalConfiguration)
             .Where(x => ctx.Set<SystemCapability>().Any(c => c.EngineeringSystemId == x.Id && c.Code == capabilityCode))
             .ToListAsync(ct);
+        foreach (var s in systems) await LoadCollectionsAsync(s, ct);
+        return systems;
+    }
 
     public async Task<IReadOnlyCollection<EngineeringSystem>> GetAllAsync(CancellationToken ct = default)
         => await ctx.EngineeringSystems
@@ -471,8 +495,16 @@ public class EngineeringSystemRepository(EngineeringSystemsDbContext ctx) : IEng
     public async Task AddAsync(EngineeringSystem system, CancellationToken ct = default)
     {
         await ctx.EngineeringSystems.AddAsync(system, ct);
-        foreach (var cap in system.Capabilities) cap.EngineeringSystemId = system.Id;
-        foreach (var res in system.Resources) res.EngineeringSystemId = system.Id;
+        foreach (var cap in system.Capabilities)
+        {
+            cap.EngineeringSystemId = system.Id;
+            ctx.Add(cap);
+        }
+        foreach (var res in system.Resources)
+        {
+            res.EngineeringSystemId = system.Id;
+            ctx.Add(res);
+        }
         await ctx.SaveChangesAsync(ct);
     }
 

@@ -205,7 +205,7 @@ public class EngineeringSystem : Entity<EngineeringSystemId>, IAggregateRoot
         Id = id; BuildingId = buildingId; Name = name; SystemType = systemType;
         Priority = priority; Description = description;
         Lifecycle = LifecycleStatus.Active;
-        OperationalStatus = OperationalStatus.Unknown;
+        OperationalStatus = OperationalStatus.Available;
 #pragma warning disable CS0618
         Status = SystemStatus.Enabled;
         LegacyStatus = SystemStatus.Enabled;
@@ -214,6 +214,20 @@ public class EngineeringSystem : Entity<EngineeringSystemId>, IAggregateRoot
         CreatedAt = DateTimeOffset.UtcNow;
         UpdatedAt = DateTimeOffset.UtcNow;
         Version = 1;
+
+        // A ventilation-capable system must carry a default ventilation configuration so it can
+        // be planned and commanded immediately after creation; otherwise the planner rejects it.
+        // The SystemMode value must fit the varchar(20) column ("BalancedSupplyExhaust" is 21 chars).
+        if (systemType is SystemType.SupplyVentilation or SystemType.Ventilation)
+        {
+            VentilationConfiguration = new VentilationSystemConfiguration(id.Value,
+                systemMode: VentilationSystemMode.SupplyOnly);
+        }
+        else if (systemType == SystemType.ExhaustVentilation)
+        {
+            VentilationConfiguration = new VentilationSystemConfiguration(id.Value,
+                systemMode: VentilationSystemMode.ExhaustOnly);
+        }
     }
 
     public static EngineeringSystem Create(BuildingId buildingId, string name, SystemType systemType,

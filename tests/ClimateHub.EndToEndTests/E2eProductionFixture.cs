@@ -70,11 +70,32 @@ public class E2eProductionFixture : WebApplicationFactory<Program>, IAsyncLifeti
 
         PostgresConnectionString = $"Host=localhost;Port={_postgresContainer.GetMappedPublicPort(5432)};Database=climate_hub_e2e;Username=climate_hub;Password=climate_hub_e2e;";
         MqttPort = _mqttContainer.GetMappedPublicPort(1883);
+        MqttHost = _mqttContainer.Hostname ?? "localhost";
         InfluxDbUrl = $"http://localhost:{_influxDbContainer.GetMappedPublicPort(8086)}";
+
+        // Mirror the deployment: the API host resolves Postgres/MQTT/Influx via environment, and
+        // migrations must exist before any request. This is the proven, reproducible setup.
+        ApplyProcessEnvironment();
+        await ClimateHub.Migrator.MigrationRunner.ApplyAllAsync(PostgresConnectionString);
 
         ApiClient = CreateAuthenticatedClient();
         AdminMqttClient = await ConnectAdminMqttClient();
         await StartGatewayAsync();
+    }
+
+    private void ApplyProcessEnvironment()
+    {
+        System.Environment.SetEnvironmentVariable("Postgres__ConnectionString", PostgresConnectionString);
+        System.Environment.SetEnvironmentVariable("Mqtt__Host", MqttHost);
+        System.Environment.SetEnvironmentVariable("Mqtt__Port", MqttPort.ToString());
+        System.Environment.SetEnvironmentVariable("Mqtt__ClientId", "climate-hub-test-api");
+        System.Environment.SetEnvironmentVariable("InfluxDb__Url", InfluxDbUrl);
+        System.Environment.SetEnvironmentVariable("InfluxDb__Token", InfluxDbToken);
+        System.Environment.SetEnvironmentVariable("InfluxDb__Organization", "climate-hub");
+        System.Environment.SetEnvironmentVariable("InfluxDb__Bucket", "climate-hub");
+        System.Environment.SetEnvironmentVariable("Jwt__SigningKey", "test-signing-key-that-is-at-least-32-characters-long");
+        System.Environment.SetEnvironmentVariable("Jwt__Issuer", "ClimateHub");
+        System.Environment.SetEnvironmentVariable("Jwt__Audience", "ClimateHub.Api");
     }
 
     public HttpClient CreateAuthenticatedClient()
@@ -125,6 +146,7 @@ public class E2eProductionFixture : WebApplicationFactory<Program>, IAsyncLifeti
         });
 
         builder.Services.AddClimateHubInfrastructure();
+        builder.Services.AddInternalEventProducerInfrastructure(PostgresConnectionString);
         builder.Services.AddBuildingModule(PostgresConnectionString);
         builder.Services.AddDevicesModule(PostgresConnectionString);
         builder.Services.AddEnvironmentModule(PostgresConnectionString);

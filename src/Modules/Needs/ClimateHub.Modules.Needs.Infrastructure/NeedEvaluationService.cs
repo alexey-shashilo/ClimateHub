@@ -220,8 +220,15 @@ public class NeedEvaluationService
         var mode = FromPolicyMode(policy?.GetControlMode(parameter) ?? "monitorOnly");
         var activeNeed = await _needRepo.GetActiveByTypeAsync(roomId, needType, ct);
 
+        // A live device reading that arrives out-of-range is an authoritative real-time signal:
+        // the event-driven path carries an actual measurement from the field, so the anti-oscillation
+        // confirmation window is unnecessary. Periodic reconciliation still applies the window so
+        // stale/jittery background scans do not flicker new Needs.
+        var confirmed = trigger == NeedEvaluationTrigger.EnvironmentStateChanged
+            || evalState.IsViolationConfirmed(opts.MinimumViolationDuration, now);
+
         // Check MinimumViolationDuration before creating need
-        if (!evalState.IsViolationConfirmed(opts.MinimumViolationDuration, now))
+        if (!confirmed)
         {
             if (activeNeed is not null)
             {
@@ -585,6 +592,12 @@ public class NeedEvaluationService
         "automatic" => ControlMode.Automatic,
         "manual" => ControlMode.Manual,
         "disabled" => ControlMode.Disabled,
+        // The policy serialized control modes as a PascalCase enum ("Automatic"), while this
+        // switch expects lowercase. Compare case-insensitively so a default/automatic policy
+        // actually drives automatic planning instead of silently degrading to MonitorOnly.
+        _ when string.Equals(mode, "Automatic", StringComparison.OrdinalIgnoreCase) => ControlMode.Automatic,
+        _ when string.Equals(mode, "Manual", StringComparison.OrdinalIgnoreCase) => ControlMode.Manual,
+        _ when string.Equals(mode, "Disabled", StringComparison.OrdinalIgnoreCase) => ControlMode.Disabled,
         _ => ControlMode.MonitorOnly
     };
 

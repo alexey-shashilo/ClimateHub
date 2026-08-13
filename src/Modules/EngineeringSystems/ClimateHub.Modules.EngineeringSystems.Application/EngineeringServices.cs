@@ -17,11 +17,8 @@ public class CapabilityRouter
     public async Task<CapabilityRoutingResult> RouteAsync(RoomId roomId, string needType,
         CancellationToken ct = default)
     {
-        var engCapability = EngineeringCapabilityCodes.GetEngCapability(needType);
-        if (engCapability is null)
-            return new CapabilityRoutingResult(null, EngineeringErrors.EngineeringCapabilityNotFound,
-                $"No engineering capability mapping for need type {needType}");
-
+        // The caller passes the engineering capability code (e.g. "eng.co2.reduce") directly.
+        var engCapability = needType;
         var systems = await _systemRepo.GetByCapabilityAsync(engCapability, ct);
         if (systems.Count == 0)
             return new CapabilityRoutingResult(null, EngineeringErrors.EngineeringCapabilityNotFound,

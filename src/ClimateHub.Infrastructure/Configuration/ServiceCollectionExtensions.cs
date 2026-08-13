@@ -52,6 +52,34 @@ public static class ServiceCollectionExtensions
         return services;
     }
 
+    /// <summary>
+    /// Registers only the producer side of the internal-event pipeline: the DB context and
+    /// the outbox/inbox repositories plus the in-process dispatcher. Unlike
+    /// <see cref="AddInternalEventInfrastructure"/>, it does NOT register the outbox worker,
+    /// so a producer host (Device Gateway) can enqueue durable events without racing the
+    /// consumer host (API) that runs the worker and subscriptions.
+    /// </summary>
+    public static IServiceCollection AddInternalEventProducerInfrastructure(this IServiceCollection services, string connectionString)
+    {
+        services.AddDbContext<InternalEventsDbContext>((sp, options) =>
+            options.UseNpgsql(connectionString, npgsql =>
+                npgsql.MigrationsHistoryTable("__ef_migrations_history", "platform")
+                      .MigrationsAssembly(typeof(InternalEventsDbContext).Assembly.FullName!))
+            .AddInterceptors(sp.GetRequiredService<DomainEventInterceptor>()));
+
+        services.AddScoped<InternalEventOutboxRepository>();
+        services.AddScoped<InternalEventInboxRepository>();
+        services.AddScoped<SseEventLogRepository>();
+        services.AddScoped<RoomEvaluationLock>();
+        services.AddSingleton<InternalEventDispatcher>();
+
+        services.AddOptions<InternalEventsOptions>()
+            .BindConfiguration(InternalEventsOptions.SectionName)
+            .ValidateDataAnnotations();
+
+        return services;
+    }
+
     public static IServiceCollection AddAuditInfrastructure(this IServiceCollection services, string connectionString)
     {
         services.AddDbContext<AuditLogDbContext>((sp, options) =>
