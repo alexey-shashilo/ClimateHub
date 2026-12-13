@@ -18,6 +18,7 @@ public class EngineeringSystemsModuleService : IEngineeringSystemsModule
     private readonly IHumidificationPlanningService _humidificationPlanning;
     private readonly ILightingPlanningService _lightingPlanning;
     private readonly IStandardEngineeringPlanningService _standardPlanning;
+    private readonly CommandPlanExecutor _commandPlanExecutor;
 
     public EngineeringSystemsModuleService(
         IEngineeringSystemRepository systemRepo,
@@ -29,7 +30,8 @@ public class EngineeringSystemsModuleService : IEngineeringSystemsModule
         IThermalPlanningService thermalPlanning,
         IHumidificationPlanningService humidificationPlanning,
         ILightingPlanningService lightingPlanning,
-        IStandardEngineeringPlanningService standardPlanning)
+        IStandardEngineeringPlanningService standardPlanning,
+        CommandPlanExecutor commandPlanExecutor)
     {
         _systemRepo = systemRepo;
         _planRepo = planRepo;
@@ -41,13 +43,14 @@ public class EngineeringSystemsModuleService : IEngineeringSystemsModule
         _humidificationPlanning = humidificationPlanning;
         _lightingPlanning = lightingPlanning;
         _standardPlanning = standardPlanning;
+        _commandPlanExecutor = commandPlanExecutor;
     }
 
     public async Task<CapabilityPlanResultDto> PlanAsync(
         EngineeringCapabilityRequestDto request,
         CancellationToken cancellationToken = default)
     {
-        var routing = await _router.RouteAsync(request.RoomId, request.CapabilityCode, cancellationToken);
+        var routing = await _router.RouteAsync(request.BuildingId, request.RoomId, request.CapabilityCode, cancellationToken);
         if (!routing.IsSuccess)
             return new CapabilityPlanResultDto(null, false, routing.FailureCode, routing.FailureReason);
 
@@ -72,7 +75,7 @@ public class EngineeringSystemsModuleService : IEngineeringSystemsModule
 
         return new CommandPlanStatusDto(
             commandPlanId, plan.Status.ToString(),
-            plan.FailureCode, plan.CreatedAt, plan.CompletedAt);
+            plan.FailureCode, plan.CreatedAt, plan.CompletedAt, plan.HasConfirmedDeviceFailure());
     }
 
     public async Task<CancelCommandPlanResultDto> CancelCommandPlanAsync(
@@ -82,13 +85,19 @@ public class EngineeringSystemsModuleService : IEngineeringSystemsModule
         if (plan is null)
             return new CancelCommandPlanResultDto(false, EngineeringErrors.CommandPlanNotFound);
 
-        if (plan.Status is CommandPlanStatus.Succeeded or CommandPlanStatus.Failed
-            or CommandPlanStatus.Cancelled or CommandPlanStatus.Expired)
+        if (plan.IsTerminal)
             return new CancelCommandPlanResultDto(false, EngineeringErrors.CommandPlanAlreadyTerminal);
 
         plan.Cancel();
-        await _planRepo.UpdateAsync(plan, cancellationToken);
         await _resourceManager.ReleaseAsync(plan, cancellationToken);
         return new CancelCommandPlanResultDto(true, null);
+    }
+
+    public async Task NotifyCommandTerminalAsync(Guid commandId, string commandStatus,
+        CancellationToken cancellationToken = default)
+    {
+        var plan = await _planRepo.GetByCommandIdAsync(commandId, cancellationToken);
+        if (plan is null) return;
+        await _commandPlanExecutor.HandleCommandTerminalEventAsync(plan, commandId, commandStatus, cancellationToken);
     }
 }

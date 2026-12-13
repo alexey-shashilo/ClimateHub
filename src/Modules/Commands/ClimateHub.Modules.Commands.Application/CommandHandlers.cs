@@ -21,6 +21,8 @@ public class CreateCommandRequest
     public string? CreatedBy { get; set; }
     public string? CorrelationId { get; set; }
     public Guid? ClientRequestId { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Guid? RequestedCommandId { get; set; }
 }
 
 public class CreateCommandHandler(
@@ -55,26 +57,27 @@ public class CreateCommandHandler(
         if (!await buildingModule.BuildingExistsAsync(buildingId, ct))
             throw new KeyNotFoundException("BUILDING_NOT_FOUND");
 
-        var cmdId = CommandId.New();
+        var cmdId = request.RequestedCommandId is { } requestedId ? CommandId.From(requestedId) : CommandId.New();
+        var expiresAt = request.ExpiresAt ?? DateTimeOffset.UtcNow.AddMinutes(2);
         var command = Command.Create(cmdId, buildingId, deviceId,
             request.CapabilityCode, request.Operation, request.ParametersJson,
-            CommandPriority.Normal, request.ExpiresAt, request.CreatedBy,
+            CommandPriority.Normal, expiresAt, request.CreatedBy,
             request.CorrelationId, request.ClientRequestId, roomId);
         command.Validate();
         command.Queue();
 
-        var mqttTopic = $"climate-hub/v1/{request.BuildingId}/{request.DeviceId}/command/execute";
+        var mqttTopic = $"climate-hub/v1/{buildingId}/{deviceId}/command/execute";
         var envelope = new
         {
             messageId = Guid.NewGuid().ToString(),
             messageType = "command.execute",
             protocolVersion = "1.0",
-            buildingId = request.BuildingId,
-            deviceId = request.DeviceId,
+            buildingId = buildingId.Value,
+            deviceId = deviceId.Value,
             commandId = cmdId.ToString(),
             attemptNumber = 1,
             createdAt = DateTimeOffset.UtcNow,
-            expiresAt = request.ExpiresAt ?? DateTimeOffset.UtcNow.AddMinutes(2),
+            expiresAt,
             payload = new
             {
                 capabilityCode = request.CapabilityCode,
@@ -113,10 +116,7 @@ public class CancelCommandHandler(ICommandRepository cmdRepo, ICommandOutboxRepo
         if (cmd is null) throw new KeyNotFoundException("COMMAND_NOT_FOUND");
         var def = await capabilityCatalog.GetDefinitionAsync(cmd.CapabilityCode, ct);
         if (def is null) throw new InvalidOperationException($"Unknown capability: {cmd.CapabilityCode}");
-        if (!CommandTransitions.IsValid(cmd.Status, CommandStatus.Cancelled))
-            throw new InvalidOperationException("COMMAND_CANNOT_BE_CANCELLED");
-
-        if (def.SupportsCancellation && cmd.Status == CommandStatus.Published)
+        if (def.SupportsCancellation && CommandTransitions.IsValid(cmd.Status, CommandStatus.CancellationRequested))
         {
             cmd.RequestCancellation();
             var topic = $"climate-hub/v1/{cmd.BuildingId}/{cmd.DeviceId}/command/cancel";
@@ -125,6 +125,18 @@ public class CancelCommandHandler(ICommandRepository cmdRepo, ICommandOutboxRepo
                 CommandId = cmd.Id,
                 DeviceId = cmd.DeviceId,
                 Topic = topic,
+                Payload = JsonSerializer.Serialize(new
+                {
+                    messageId = Guid.NewGuid(),
+                    messageType = "command.cancel",
+                    protocolVersion = "1.0",
+                    buildingId = cmd.BuildingId.Value,
+                    deviceId = cmd.DeviceId.Value,
+                    commandId = cmd.Id.Value,
+                    attemptNumber = cmd.CurrentAttemptNumber,
+                    createdAt = DateTimeOffset.UtcNow,
+                    payload = new { }
+                }),
                 Status = "Pending",
                 CreatedAt = DateTimeOffset.UtcNow,
                 AvailableAt = DateTimeOffset.UtcNow

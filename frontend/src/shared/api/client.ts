@@ -1,22 +1,9 @@
-import type { ApiProblemDetails } from '@shared/contracts';
+import { apiBaseUrl, mocksEnabled, readApiError } from './http';
+import { browserSession } from './session';
 
-export class ApiError extends Error {
-  public readonly status: number;
-  public readonly details: ApiProblemDetails | null;
+export { ApiError } from './http';
 
-  constructor(message: string, status: number, details?: ApiProblemDetails) {
-    super(message);
-    this.name = 'ApiError';
-    this.status = status;
-    this.details = details ?? null;
-  }
-
-  get errorCode(): string | undefined {
-    return this.details?.errorCode ?? this.details?.title;
-  }
-}
-
-export function createApiClient(baseUrl: string) {
+export function createApiClient(baseUrl: string, transport: typeof browserSession.fetch = (url, init) => fetch(url, init)) {
   async function request<T>(
     method: string,
     path: string,
@@ -24,30 +11,14 @@ export function createApiClient(baseUrl: string) {
     signal?: AbortSignal,
   ): Promise<T> {
     const url = `${baseUrl}${path}`;
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-
-    const response = await fetch(url, {
+    const response = await transport(url, {
       method,
-      headers,
-      body: body ? JSON.stringify(body) : undefined,
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal,
     });
 
-    if (!response.ok) {
-      let details: ApiProblemDetails | undefined;
-      try {
-        details = (await response.json()) as ApiProblemDetails;
-      } catch {
-        // response not json
-      }
-      throw new ApiError(
-        details?.detail ?? response.statusText,
-        response.status,
-        details,
-      );
-    }
+    if (!response.ok) throw await readApiError(response);
 
     if (response.status === 204) return undefined as T;
 
@@ -70,7 +41,7 @@ let _client: ApiClient | null = null;
 
 export function getApiClient(): ApiClient {
   if (!_client) {
-    _client = createApiClient(import.meta.env.VITE_API_BASE_URL ?? '');
+    _client = createApiClient(apiBaseUrl, mocksEnabled ? undefined : browserSession.fetch);
   }
   return _client;
 }

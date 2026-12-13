@@ -30,11 +30,15 @@ services:
     environment:
       MOSQUITTO_USERNAME: ${MQTT_MONITOR_USERNAME:-climate-hub-healthcheck}
       MOSQUITTO_PASSWORD: ${MQTT_MONITOR_PASSWORD:?MQTT_MONITOR_PASSWORD is required}
-    # Broker is configured with allow_anonymous false, so the healthcheck must present
-    # real credentials. MOSQUITTO_USERNAME/MOSQUITTO_PASSWORD are passed to mosquitto_sub
-    # via environment variables (not CLI process args) to avoid leaking the secret in ps.
+    # mosquitto_sub reads its default options from $XDG_CONFIG_HOME/mosquitto_sub.
+    # Keep the password out of its process arguments.
     healthcheck:
-      test: ["CMD-SHELL", "mosquitto_sub -C 1 -t '$$SYS/broker/uptime' -d > /dev/null 2>&1 || exit 1"]
+      test:
+        - CMD-SHELL
+        - >-
+          umask 077; cfg=$$(mktemp -d) || exit 1; trap 'rm -rf "$$cfg"' EXIT;
+          printf '%s\n' "-u $$MOSQUITTO_USERNAME" "-P $$MOSQUITTO_PASSWORD" > "$$cfg/mosquitto_sub" &&
+          XDG_CONFIG_HOME="$$cfg" mosquitto_sub -W 4 -C 1 -t '$$SYS/broker/uptime' > /dev/null 2>&1
       interval: 15s
       timeout: 5s
       retries: 5
@@ -104,7 +108,7 @@ services:
       influxdb:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/health/live"]
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--output-document=/dev/null", "http://localhost:8080/health/live"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -117,6 +121,7 @@ services:
     container_name: climate-hub-gateway
     environment:
       DOTNET_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:5001
       Postgres__ConnectionString: "Host=postgres;Port=5432;Database=climate_hub;Username=climate_hub;Password=${POSTGRES_PASSWORD}"
       Mqtt__Host: mosquitto
       Mqtt__Port: "1883"
@@ -133,7 +138,7 @@ services:
       mosquitto:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:5001/health/live"]
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--output-document=/dev/null", "http://localhost:5001/health/live"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -142,12 +147,11 @@ services:
     restart: unless-stopped
 
   migrator:
-    image: climatehub/api:${CLIMATE_HUB_VERSION:-latest}
+    image: climatehub/migrator:${CLIMATE_HUB_VERSION:-latest}
     container_name: climate-hub-migrator
     environment:
-      ASPNETCORE_ENVIRONMENT: Migration
+      DOTNET_ENVIRONMENT: Production
       Postgres__ConnectionString: "Host=postgres;Port=5432;Database=climate_hub;Username=climate_hub;Password=${POSTGRES_PASSWORD}"
-    command: ["dotnet", "ClimateHub.Api.dll", "--migrate-only"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -207,13 +211,17 @@ services:
     restart: unless-stopped
 
   caddy:
-    image: caddy:2.9-alpine
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.caddy
     container_name: climate-hub-caddy
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+      TLS_MODE: ${TLS_MODE:-internal}
     ports:
       - "${HTTP_PORT:-80}:80"
       - "${HTTPS_PORT:-443}:443"
     volumes:
-      - ./caddy/Caddyfile:/etc/caddy/Caddyfile
       - caddy-data:/data
       - caddy-config:/config
       - ./certificates:/certificates:ro

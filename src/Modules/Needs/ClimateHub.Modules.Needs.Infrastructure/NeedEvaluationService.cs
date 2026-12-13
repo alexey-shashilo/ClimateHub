@@ -18,6 +18,8 @@ namespace ClimateHub.Modules.Needs.Infrastructure;
 
 public class NeedEvaluationService
 {
+    internal const string ClimateOrchestrator = "climate-orchestrator";
+    private static readonly TimeSpan MaximumEffectMeasurementAge = TimeSpan.FromMinutes(10);
     private readonly IRoomEnvironmentStateReader _envReader;
     private readonly IRoomPolicyReader _policyReader;
     private readonly INeedRepository _needRepo;
@@ -93,12 +95,20 @@ public class NeedEvaluationService
             ["CausationId"] = causationId ?? ""
         }))
         {
+            var active = await _needRepo.GetActiveByRoomAsync(roomId, ct);
+            foreach (var dto in active.Where(n => IsClimateLinked(n.SelectedEngineeringSystemId, n.ActiveCommandPlanId)))
+            {
+                var need = await _needRepo.GetByIdAsync(dto.Id, ct);
+                if (need is null) continue;
+                await ReconcileLinkedClimateNeedAsync(need, parameters, now, trigger, correlationId, causationId, ct);
+            }
+
             foreach (var param in parameters)
             {
                 if (param.Value is null) continue;
                 var current = param.Value.Value;
 
-                if (param.Quality is "sensorError" or "rejected" or "unknown")
+                if (!double.IsFinite(current) || param.Quality is "sensorError" or "rejected" or "unknown" or "invalid")
                     continue;
 
                 var opts = _antiOscillation.GetForParameter(param.Parameter);
@@ -113,6 +123,94 @@ public class NeedEvaluationService
                 await HandleParameterOutOfRangeAsync(roomId, buildingId.Value.Value, param.Parameter, current, needType.Value, severity, deviation, min, max, pref, policy, now, opts, trigger, correlationId, causationId, ct);
             }
         }
+    }
+
+    internal static bool IsClimateLinked(string? systemId, string? planId) =>
+        systemId == ClimateOrchestrator && planId is not null;
+
+    private async Task ReconcileLinkedClimateNeedAsync(Need need, IReadOnlyCollection<ParameterStateDto> parameters,
+        DateTimeOffset now, NeedEvaluationTrigger trigger, string? correlationId, string? causationId, CancellationToken ct)
+    {
+        if (!IsClimateLinked(need.SelectedEngineeringSystemId, need.ActiveCommandPlanId)
+            || need.SelectedEngineeringCapabilityCode is not { } capability
+            || need.Status is not (NeedStatus.Detected or NeedStatus.Planned or NeedStatus.Executing or NeedStatus.WaitingForEffect))
+            return;
+
+        // Keep the existing retry path, but only on the persisted proof that nothing was dispatched.
+        await ClearSafeToRetryPlanAsync(need, ct);
+        if (need.ActiveCommandPlanId is not { } planId) return;
+
+        var outcome = await _climateModule.GetNeedPlanStatusAsync(need.RoomId, need.Id.ToString(), planId, capability, ct);
+        var previousStatus = need.Status;
+        var previousVersion = need.Version;
+        ApplyClimatePlanOutcome(need, outcome, parameters.FirstOrDefault(p => p.Parameter == need.SourceParameterCode),
+            _antiOscillation.GetForParameter(need.SourceParameterCode ?? ""), now);
+        if (need.Version == previousVersion) return;
+
+        await _needRepo.UpdateAsync(need, ct);
+        if (need.Status == previousStatus) return;
+
+        await SaveEvaluationAsync(need, trigger, previousStatus.ToString(), need.Status.ToString(),
+            correlationId, causationId, ct, failureCode: need.PlanningFailureCode);
+        var eventType = need.Status switch
+        {
+            NeedStatus.Blocked => "need.blocked",
+            NeedStatus.Satisfied => "need.satisfied",
+            _ => "need.waitingForEffect"
+        };
+        await PublishNeedEventAsync(eventType, need, correlationId, causationId, ct);
+    }
+
+    internal static void ApplyClimatePlanOutcome(Need need, ClimateNeedPlanStatus? outcome, ParameterStateDto? sample,
+        ParameterOptions opts, DateTimeOffset now)
+    {
+        if (outcome?.Outcome == ClimateNeedPlanOutcome.Failed)
+        {
+            need.ClearStableSince();
+            need.ClearEffectEvaluationDue();
+            need.Block(outcome.FailureCode ?? "CLIMATE_PLAN_FAILED");
+            return;
+        }
+        if (outcome?.Outcome != ClimateNeedPlanOutcome.Succeeded) return;
+
+        if (need.Status != NeedStatus.WaitingForEffect)
+            need.WaitForClimateEffect(opts.EffectEvaluationDelay);
+
+        if (outcome.DispatchStartedAt is not { } startedAt || sample?.MeasuredAt is not { } measuredAt
+            || !string.Equals(sample.Quality, "valid", StringComparison.OrdinalIgnoreCase)
+            || sample.Value is not double value || !double.IsFinite(value)
+            || measuredAt < startedAt || measuredAt > now || now - measuredAt > MaximumEffectMeasurementAge)
+        {
+            need.ClearStableSince();
+            return;
+        }
+
+        if (measuredAt < need.SourceMeasuredAt) return;
+        var min = need.DesiredMin;
+        var max = need.DesiredMax;
+        var stable = need.Type switch
+        {
+            NeedType.Co2Reduction => value >= min && value <= max,
+            NeedType.TemperatureCooling or NeedType.HumidityDecrease or NeedType.IlluminanceDecrease =>
+                value >= min && value <= max - opts.ResolutionHysteresis,
+            _ => value >= min + opts.ResolutionHysteresis && value <= max
+        };
+
+        if (stable)
+        {
+            need.SetStableSince(now);
+            if (now - need.StableSince >= opts.MinimumSatisfactionDuration)
+            {
+                need.ClearEffectEvaluationDue();
+                need.Satisfy();
+            }
+        }
+        else
+            need.ClearStableSince();
+
+        if (measuredAt != need.SourceMeasuredAt)
+            need.RecordEffectMeasurement(value, Math.Max(0, Math.Max(min - value, value - max)),
+                value >= min && value <= max ? NeedSeverity.Low : need.Severity, measuredAt);
     }
 
     private async Task HandleParameterInRangeAsync(RoomId roomId, Guid buildingId, string parameter, double current, DateTimeOffset now,
@@ -132,7 +230,7 @@ public class NeedEvaluationService
         }
 
         var existingNeed = await _needRepo.GetActiveByTypeAsync(roomId, MapParameterToNeedType(parameter), ct);
-        if (existingNeed is null) return;
+        if (existingNeed is null || IsClimateLinked(existingNeed.SelectedEngineeringSystemId, existingNeed.ActiveCommandPlanId)) return;
 
         if (existingNeed.Status == NeedStatus.WaitingForEffect)
         {
@@ -193,7 +291,7 @@ public class NeedEvaluationService
         if (deviation < opts.DetectionDeadband)
         {
             var existingDetected = await _needRepo.GetActiveByTypeAsync(roomId, needType, ct);
-            if (existingDetected is not null)
+            if (existingDetected is not null && !IsClimateLinked(existingDetected.SelectedEngineeringSystemId, existingDetected.ActiveCommandPlanId))
             {
                 existingDetected.UpdateEvaluation(current, deviation, severity);
                 await _needRepo.UpdateAsync(existingDetected, ct);
@@ -219,9 +317,17 @@ public class NeedEvaluationService
 
         var mode = FromPolicyMode(policy?.GetControlMode(parameter) ?? "monitorOnly");
         var activeNeed = await _needRepo.GetActiveByTypeAsync(roomId, needType, ct);
+        if (activeNeed is not null && IsClimateLinked(activeNeed.SelectedEngineeringSystemId, activeNeed.ActiveCommandPlanId)) return;
+
+        // A live device reading that arrives out-of-range is an authoritative real-time signal:
+        // the event-driven path carries an actual measurement from the field, so the anti-oscillation
+        // confirmation window is unnecessary. Periodic reconciliation still applies the window so
+        // stale/jittery background scans do not flicker new Needs.
+        var confirmed = trigger == NeedEvaluationTrigger.EnvironmentStateChanged
+            || evalState.IsViolationConfirmed(opts.MinimumViolationDuration, now);
 
         // Check MinimumViolationDuration before creating need
-        if (!evalState.IsViolationConfirmed(opts.MinimumViolationDuration, now))
+        if (!confirmed)
         {
             if (activeNeed is not null)
             {
@@ -300,7 +406,7 @@ public class NeedEvaluationService
 
         if (mode == ControlMode.Automatic && need.Status == NeedStatus.Detected)
         {
-            await PlanAndExecuteAsync(need, trigger, correlationId, causationId, ct);
+            await PlanAndExecuteCoreAsync(need, trigger, false, correlationId, causationId, ct);
         }
     }
 
@@ -344,31 +450,46 @@ public class NeedEvaluationService
         });
 
         if (mode == ControlMode.Automatic)
-            await PlanAndExecuteAsync(need, trigger, correlationId, causationId, ct);
+            await PlanAndExecuteCoreAsync(need, trigger, false, correlationId, causationId, ct);
     }
 
-    public async Task PlanAndExecuteAsync(Need need,
+    public Task PlanAndExecuteAsync(Need need,
         NeedEvaluationTrigger trigger = NeedEvaluationTrigger.ManualRequest,
         string? correlationId = null, string? causationId = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        PlanAndExecuteCoreAsync(need, trigger, trigger == NeedEvaluationTrigger.ManualRequest, correlationId, causationId, ct);
+
+    private async Task ClearSafeToRetryPlanAsync(Need need, CancellationToken ct)
     {
+        if (need.ActiveCommandId is null && need.ActiveCommandPlanId is { } planId
+            && need.Status is NeedStatus.Detected or NeedStatus.Planned or NeedStatus.Planning
+            && await _climateModule.IsPlanSafeToRetryAsync(need.RoomId, need.Id.ToString(), planId, ct))
+        {
+            need.ResetPlanningWithoutDispatch();
+            await _needRepo.UpdateAsync(need, ct);
+        }
+    }
+
+    private async Task PlanAndExecuteCoreAsync(Need need, NeedEvaluationTrigger trigger, bool isManualRequest,
+        string? correlationId, string? causationId, CancellationToken ct)
+    {
+        await ClearSafeToRetryPlanAsync(need, ct);
+        if (need.Status != NeedStatus.Detected || need.ActiveCommandId is not null
+            || need.ActiveCommandPlanId is not null || need.CooldownUntil > DateTimeOffset.UtcNow)
+            return;
+
+        if (need.SourceParameterCode is not { } parameter)
+            return;
+
+        var policy = await _policyReader.GetByRoomAsync(need.RoomId, ct);
+        var currentMode = FromPolicyMode(policy?.GetControlMode(parameter) ?? "monitorOnly");
+        if (!AllowsExecution(currentMode, isManualRequest))
+            return;
+
+        need.BeginPlanning(currentMode);
+        await _needRepo.UpdateAsync(need, ct);
         try
         {
-            if (need.ActiveCommandId is not null || need.ActiveCommandPlanId is not null)
-            {
-                _logger.LogDebug("Need {NeedId} already has active command/plan", need.Id);
-                return;
-            }
-
-            if (need.Mode != ControlMode.Automatic && trigger != NeedEvaluationTrigger.ManualRequest)
-            {
-                _logger.LogDebug("Need {NeedId} mode is {Mode}, skipping automatic planning", need.Id, need.Mode);
-                return;
-            }
-
-            need.BeginPlanning();
-            await _needRepo.UpdateAsync(need, ct);
-
             var engCapCode = CapabilityPlanner.GetEngineeringCapabilityCode(need.Type);
             if (engCapCode is null)
             {
@@ -379,61 +500,54 @@ public class NeedEvaluationService
                 return;
             }
 
-            await PlanThroughEngineeringSystemsAsync(need, engCapCode, trigger, correlationId, causationId, ct);
+            await PlanThroughEngineeringSystemsAsync(need, engCapCode, trigger, isManualRequest, correlationId, causationId, ct);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Need {NeedId} planning failed", need.Id);
-            need.Block("PLANNING_ERROR");
-            await _needRepo.UpdateAsync(need, ct);
-            await SaveEvaluationAsync(need, trigger, "Planning", "Blocked", correlationId, causationId, ct, failureCode: "PLANNING_ERROR");
-            await PublishNeedEventAsync("need.blocked", need, correlationId, causationId, ct);
+            if (need.Status != NeedStatus.Planning) throw;
+            // An exception is not proof that Climate failed before dispatch. Do not retry.
         }
     }
 
+    private static bool AllowsExecution(ControlMode mode, bool isManualRequest) =>
+        mode == ControlMode.Automatic || (isManualRequest && mode == ControlMode.Manual);
+
     private async Task PlanThroughEngineeringSystemsAsync(Need need, string engCapCode,
-        NeedEvaluationTrigger trigger, string? correlationId, string? causationId,
+        NeedEvaluationTrigger trigger, bool isManualRequest, string? correlationId, string? causationId,
         CancellationToken ct)
     {
-        try
+        _logger.LogInformation("Need {NeedId} forwarding to Climate Orchestrator", need.Id);
+        var climateResult = await _climateModule.PlanRoomAndExecuteAsync(
+            need.RoomId, need.Id.ToString(), "Comfort", ct, new(engCapCode, isManualRequest));
+
+        if (climateResult.Plan is not { } plan)
         {
-            _logger.LogInformation("Need {NeedId} forwarding to Climate Orchestrator", need.Id);
-            var climateResult = await _climateModule.PlanRoomAsync(
-                need.RoomId, "Comfort", ct);
-
-            if (climateResult.Plan?.SubPlans.Any(sp =>
-                sp.CapabilityCode == engCapCode && sp.Priority != "Blocked") == true)
-            {
-                var commandPlanId = climateResult.Plan.PlanId;
-                need.MarkEngineeringPlanned("climate-orchestrator", engCapCode, commandPlanId);
-                await _needRepo.UpdateAsync(need, ct);
-                await SaveEvaluationAsync(need, trigger, "Planning", "Planned",
-                    correlationId, causationId, ct);
-                await PublishNeedEventAsync("need.planned", need, correlationId, causationId, ct);
-                _logger.LogInformation("Need {NeedId} planned via Climate Orchestrator, PlanId {PlanId}",
-                    need.Id, commandPlanId);
-                return;
-            }
-
-            _logger.LogWarning("Need {NeedId} Climate Orchestrator had no matching plan for capability {CapabilityCode}. " +
-                "Need → Climate → Engineering chain failed. Blocking need.",
-                need.Id, engCapCode);
-
-            need.Block("CLIMATE_PLAN_MISSING_CAPABILITY");
+            // Another Need owns the active room plan. Do not attach this Need to it.
+            need.ResetPlanningWithoutDispatch();
+            need.SetCooldown(_antiOscillation.GetForParameter(need.SourceParameterCode!).CommandCooldown);
             await _needRepo.UpdateAsync(need, ct);
-            await SaveEvaluationAsync(need, trigger, "Planning", "Blocked",
-                correlationId, causationId, ct, failureCode: "CLIMATE_PLAN_MISSING_CAPABILITY");
-            await PublishNeedEventAsync("need.blocked", need, correlationId, causationId, ct);
+            return;
         }
-        catch (Exception ex)
+
+        if (!(plan.SubPlans.All(sp => sp.EngineeringCommandPlanId is null)
+            && ((plan.Status == "Blocked" && plan.StartedAt is null)
+                || (plan.Status == "Failed" && plan.FailureCode == "CLIMATE_PLAN_NO_DISPATCH"))))
         {
-            _logger.LogError(ex, "Need {NeedId} climate planning failed", need.Id);
-            need.Block("CLIMATE_PLANNING_ERROR");
+            // An owned plan may already have dispatched, even if its Engineering link is not yet visible.
+            need.MarkEngineeringPlanned(ClimateOrchestrator, engCapCode, plan.PlanId);
             await _needRepo.UpdateAsync(need, ct);
-            await SaveEvaluationAsync(need, trigger, "Planning", "Blocked",
-                correlationId, causationId, ct, failureCode: "CLIMATE_PLANNING_ERROR");
-            await PublishNeedEventAsync("need.blocked", need, correlationId, causationId, ct);
+            await SaveEvaluationAsync(need, trigger, "Planning", "Planned", correlationId, causationId, ct);
+            await PublishNeedEventAsync("need.planned", need, correlationId, causationId, ct);
+            return;
         }
+
+        var failureCode = plan.FailureCode ?? "CLIMATE_PLAN_MISSING_CAPABILITY";
+        need.Block(failureCode);
+        await _needRepo.UpdateAsync(need, ct);
+        await SaveEvaluationAsync(need, trigger, "Planning", "Blocked", correlationId, causationId, ct, failureCode: failureCode);
+        await PublishNeedEventAsync("need.blocked", need, correlationId, causationId, ct);
     }
 
     public async Task HandleCommandTerminalEventAsync(NeedId needId, CmdId commandId, string commandStatus,
@@ -444,6 +558,16 @@ public class NeedEvaluationService
         if (need is null)
         {
             _logger.LogWarning("Need {NeedId} not found for command {CommandId} terminal event", needId, commandId);
+            return;
+        }
+
+        if (IsClimateLinked(need.SelectedEngineeringSystemId, need.ActiveCommandPlanId))
+        {
+            if (need.Status is NeedStatus.Blocked or NeedStatus.Satisfied or NeedStatus.Cancelled or NeedStatus.Expired)
+                return;
+            // This event is only a wake-up hint: the whole linked plan, not an individual step, is authoritative.
+            var parameters = await _envReader.GetParametersAsync(need.RoomId, ct);
+            await ReconcileLinkedClimateNeedAsync(need, parameters, DateTimeOffset.UtcNow, trigger, correlationId, causationId, ct);
             return;
         }
 
@@ -585,6 +709,12 @@ public class NeedEvaluationService
         "automatic" => ControlMode.Automatic,
         "manual" => ControlMode.Manual,
         "disabled" => ControlMode.Disabled,
+        // The policy serialized control modes as a PascalCase enum ("Automatic"), while this
+        // switch expects lowercase. Compare case-insensitively so a default/automatic policy
+        // actually drives automatic planning instead of silently degrading to MonitorOnly.
+        _ when string.Equals(mode, "Automatic", StringComparison.OrdinalIgnoreCase) => ControlMode.Automatic,
+        _ when string.Equals(mode, "Manual", StringComparison.OrdinalIgnoreCase) => ControlMode.Manual,
+        _ when string.Equals(mode, "Disabled", StringComparison.OrdinalIgnoreCase) => ControlMode.Disabled,
         _ => ControlMode.MonitorOnly
     };
 

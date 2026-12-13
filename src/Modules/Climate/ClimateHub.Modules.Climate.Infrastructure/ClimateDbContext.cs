@@ -37,7 +37,7 @@ public class ClimateDbContext(DbContextOptions<ClimateDbContext> options) : DbCo
             e.Property(g => g.EnvironmentStateVersion).HasMaxLength(50);
             e.Property(g => g.Version).IsRequired().IsConcurrencyToken();
             e.Ignore(g => g.DomainEvents);
-            e.HasIndex(g => g.RoomId).IsUnique().HasFilter("Status IN ('Active','Planning','Executing','WaitingForEffect','Blocked')");
+            e.HasIndex(g => g.RoomId).IsUnique();
             e.HasIndex(g => new { g.BuildingId, g.Status });
         });
 
@@ -59,6 +59,7 @@ public class ClimateDbContext(DbContextOptions<ClimateDbContext> options) : DbCo
             e.Property(p => p.IdempotencyKey).HasMaxLength(200);
             e.Property(p => p.Version).IsRequired().IsConcurrencyToken();
             e.Ignore(p => p.DomainEvents);
+            e.Ignore(p => p.HasConfirmedDispatch);
 
             e.HasMany(p => p.SubPlans)
                 .WithOne()

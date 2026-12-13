@@ -1,6 +1,6 @@
 using ClimateHub.Modules.Commands.Domain;
 using ClimateHub.Modules.Commands.Domain.Repositories;
-using ClimateHub.Modules.Commands.Infrastructure.Repositories;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -50,36 +50,31 @@ public class CommandTimeoutWorker : BackgroundService
                 var staleness = DateTimeOffset.UtcNow.Add(-opts.ExecutionTimeout);
                 var staleCommands = await cmdRepo.GetStaleAsync(staleness, stoppingToken);
 
-                foreach (var cmd in staleCommands)
-                {
-                    try
-                    {
-                        cmd.Timeout();
-                        await cmdRepo.UpdateAsync(cmd, stoppingToken);
-                        _logger.LogInformation("Command {Id} timed out (execution > {Timeout})", cmd.Id, opts.ExecutionTimeout);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Failed to timeout command {Id}", cmd.Id);
-                    }
-                }
-
                 var queuedCutoff = DateTimeOffset.UtcNow.Add(-opts.QueuedTimeout);
                 var stuckQueued = await cmdRepo.GetStuckQueuedAsync(queuedCutoff, stoppingToken);
-                foreach (var cmd in stuckQueued)
+                foreach (var candidate in staleCommands.Concat(stuckQueued))
                 {
                     try
                     {
+                        using var commandScope = _scopeFactory.CreateScope();
+                        var db = commandScope.ServiceProvider.GetRequiredService<CommandsDbContext>();
+                        await using var tx = await db.Database.BeginTransactionAsync(stoppingToken);
+                        var cmd = await db.Commands.SingleOrDefaultAsync(c => c.Id == candidate.Id, stoppingToken);
+                        if (cmd is null || cmd.Version != candidate.Version) continue;
                         cmd.Timeout();
-                        await cmdRepo.UpdateAsync(cmd, stoppingToken);
-                        _logger.LogInformation("Stuck queued command {Id} timed out (queued > {Timeout})", cmd.Id, opts.QueuedTimeout);
+                        await db.SaveChangesAsync(stoppingToken);
+                        await CommandTerminalEvents.EnqueueAsync(commandScope.ServiceProvider, tx, cmd, stoppingToken);
+                        await tx.CommitAsync(stoppingToken);
+                        _logger.LogInformation("Command {Id} timed out", cmd.Id);
                     }
-                    catch (Exception ex)
+                    catch (DbUpdateConcurrencyException) { }
+                    catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
                     {
-                        _logger.LogWarning(ex, "Failed to timeout stuck queued command {Id}", cmd.Id);
+                        _logger.LogWarning(ex, "Failed to timeout command {Id}", candidate.Id);
                     }
                 }
             }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "CommandTimeoutWorker error");

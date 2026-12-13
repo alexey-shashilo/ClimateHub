@@ -102,6 +102,30 @@ public class RoomParameterEvaluationStateRepository(NeedsDbContext ctx) : IRoomP
         ctx.RoomParameterEvaluationStates.Update(state);
         await ctx.SaveChangesAsync(ct);
     }
+
+    public async Task<IReadOnlyCollection<RoomId>> GetRoomIdsWithPendingViolationCandidatesAsync(CancellationToken ct = default)
+    {
+        var activeStatuses = new[]
+        {
+            NeedStatus.Detected, NeedStatus.Planning, NeedStatus.Planned,
+            NeedStatus.Executing, NeedStatus.WaitingForEffect, NeedStatus.Blocked
+        };
+
+        // Rooms whose persisted evaluation state still holds a violation start timestamp
+        // (T0) but for which no active Need exists for that parameter yet. The periodic
+        // worker re-evaluates these rooms so a sustained violation can be confirmed once
+        // MinimumViolationDuration elapses — even when no Need has been created (yet).
+        var rooms = await ctx.RoomParameterEvaluationStates
+            .Where(s => s.ViolationSince.HasValue
+                && !ctx.Needs.Any(n => n.RoomId == s.RoomId
+                    && n.SourceParameterCode == s.ParameterCode
+                    && activeStatuses.Contains(n.Status)))
+            .Select(s => s.RoomId)
+            .Distinct()
+            .ToListAsync(ct);
+
+        return rooms;
+    }
 }
 
 public class NeedsRepository(NeedsDbContext ctx) : INeedRepository
@@ -132,9 +156,11 @@ public class NeedsRepository(NeedsDbContext ctx) : INeedRepository
         return await ctx.Needs.Where(n =>
             n.Status == NeedStatus.Detected || n.Status == NeedStatus.Planning || n.Status == NeedStatus.Planned ||
             n.Status == NeedStatus.Executing || n.Status == NeedStatus.WaitingForEffect || n.Status == NeedStatus.Blocked)
-            .Where(n => n.CooldownUntil == null || n.CooldownUntil <= now)
-            .Where(n => n.EffectEvaluationDueAt == null || n.EffectEvaluationDueAt <= now)
-            .Where(n => n.LastEvaluationAt == null || n.LastEvaluationAt <= now.AddMinutes(-2))
+            .Where(n => (n.SelectedEngineeringSystemId == NeedEvaluationService.ClimateOrchestrator && n.ActiveCommandPlanId != null
+                         && n.Status != NeedStatus.Blocked)
+                || ((n.CooldownUntil == null || n.CooldownUntil <= now)
+                    && (n.EffectEvaluationDueAt == null || n.EffectEvaluationDueAt <= now)
+                    && (n.LastEvaluationAt == null || n.LastEvaluationAt <= now.AddMinutes(-2))))
             .OrderByDescending(n => n.Severity).Select(n => ToDto(n)).ToListAsync(ct);
     }
 

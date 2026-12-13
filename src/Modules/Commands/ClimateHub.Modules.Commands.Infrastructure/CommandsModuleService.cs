@@ -2,13 +2,17 @@ using ClimateHub.Modules.Commands.Application;
 using ClimateHub.Modules.Commands.Contracts;
 using ClimateHub.Modules.Commands.Domain;
 using ClimateHub.Modules.Commands.Domain.Repositories;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace ClimateHub.Modules.Commands.Infrastructure;
 
 public class CommandsModuleService(
     CreateCommandHandler createHandler,
     CancelCommandHandler cancelHandler,
-    ICommandRepository commandRepo) : ICommandsModule
+    ICommandRepository commandRepo,
+    CommandsDbContext context,
+    IServiceProvider services) : ICommandsModule
 {
     public async Task<CreateCommandResultDto> CreateAsync(CreateCommandRequestDto request, CancellationToken ct = default)
     {
@@ -22,10 +26,29 @@ public class CommandsModuleService(
             ParametersJson = request.ParametersJson,
             CreatedBy = request.CreatedBy,
             CorrelationId = request.CorrelationId,
+            RequestedCommandId = request.RequestedCommandId,
         };
 
-        var result = await createHandler.HandleAsync(req, ct);
+        var result = await CreateCommandAsync(req, ct);
         return new CreateCommandResultDto(new CommandIdDto(result.Id.Value), result.Status.ToString());
+    }
+
+    public async Task<Command> CreateCommandAsync(CreateCommandRequest request, CancellationToken ct)
+    {
+        await using var tx = await context.Database.BeginTransactionAsync(ct);
+        var result = await createHandler.HandleAsync(request, ct);
+        await tx.CommitAsync(ct);
+        return result;
+    }
+
+    public async Task<Command> CancelCommandAsync(CommandId commandId, CancellationToken ct)
+    {
+        await using var tx = await context.Database.BeginTransactionAsync(ct);
+        var result = await cancelHandler.HandleAsync(commandId, ct);
+        if (result.Status == CommandStatus.Cancelled)
+            await CommandTerminalEvents.EnqueueAsync(services, tx, result, ct);
+        await tx.CommitAsync(ct);
+        return result;
     }
 
     public async Task<CommandStatusDto?> GetStatusAsync(CommandIdDto commandId, CancellationToken ct = default)
@@ -44,10 +67,10 @@ public class CommandsModuleService(
     {
         try
         {
-            await cancelHandler.HandleAsync(new CommandId(commandId.Value), ct);
+            await CancelCommandAsync(new CommandId(commandId.Value), ct);
             return new CancelCommandResultDto(true, null);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new CancelCommandResultDto(false, ex.GetType().Name);
         }

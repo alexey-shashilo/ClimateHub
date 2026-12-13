@@ -22,4 +22,6 @@ public static class ClimateErrors
     public const string EngineeringSubPlanFailed = "ENGINEERING_SUB_PLAN_FAILED";
     public const string EngineeringSubPlanUnavailable = "ENGINEERING_SUB_PLAN_UNAVAILABLE";
     public const string InvalidGraphError = "CLIMATE_PLAN_INVALID_GRAPH";
+    public const string NoDispatch = "CLIMATE_PLAN_NO_DISPATCH";
+    public const string DispatchUncertain = "CLIMATE_DISPATCH_UNCERTAIN";
 }

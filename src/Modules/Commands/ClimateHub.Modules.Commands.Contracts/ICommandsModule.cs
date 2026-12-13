@@ -16,7 +16,8 @@ public record CreateCommandRequestDto(
     string Operation,
     string ParametersJson,
     string CreatedBy,
-    string? CorrelationId);
+    string? CorrelationId,
+    Guid? RequestedCommandId = null);
 
 public record CreateCommandResultDto(CommandIdDto CommandId, string Status);
 

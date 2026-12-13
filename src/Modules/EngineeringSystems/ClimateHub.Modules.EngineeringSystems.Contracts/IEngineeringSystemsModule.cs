@@ -45,7 +45,8 @@ public record CommandPlanStatusDto(
     string Status,
     string? FailureCode,
     DateTimeOffset CreatedAt,
-    DateTimeOffset? CompletedAt);
+    DateTimeOffset? CompletedAt,
+    bool IsFailureConfirmed = false);
 
 public enum EngineeringRouteResultStatus
 {
@@ -70,5 +71,12 @@ public interface IEngineeringSystemsModule
 
     Task<CancelCommandPlanResultDto> CancelCommandPlanAsync(
         CommandPlanIdDto commandPlanId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Applies a terminal result to the step identified by <paramref name="commandId"/>.
+    /// If this finishes the owning plan, its reserved resources are released once.
+    /// </summary>
+    Task NotifyCommandTerminalAsync(Guid commandId, string commandStatus,
         CancellationToken cancellationToken = default);
 }

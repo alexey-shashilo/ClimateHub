@@ -19,6 +19,8 @@ using ClimateHub.Modules.IAM.Domain;
 using ClimateHub.Api.Authorization;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.IdentityModel.Tokens;
 using Npgsql;
 using Serilog;
@@ -45,6 +47,7 @@ try
     builder.Services.AddClimateHubInfrastructure();
     builder.Services.AddInternalEventInfrastructure(postgresConnectionString);
     builder.Services.AddClimateHubApiServices();
+    builder.Services.AddClimateHubRateLimiting();
     builder.Services.AddBuildingModule(postgresConnectionString);
     builder.Services.AddDevicesModule(postgresConnectionString);
     builder.Services.AddEnvironmentModule(postgresConnectionString);
@@ -110,9 +113,21 @@ try
 
     var app = builder.Build();
 
-    // Security middleware (order matters: rate limiting before everything)
+    // Forwarded headers: the deployment sits behind a single Caddy reverse proxy. Caddy is the
+    // only entry point that reaches Kestrel (the API container is not otherwise exposed), so the
+    // chain has exactly one proxy hop. ForwardLimit=1 consumes only the nearest X-Forwarded-For
+    // entry written by Caddy, giving the real client IP for the rate-limit partition key. If the
+    // deployment ever exposes Kestrel directly, KnownProxies/KnownNetworks must be configured to
+    // restrict which peers are trusted to supply forwarded headers.
+    app.UseForwardedHeaders(new ForwardedHeadersOptions
+    {
+        ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
+        ForwardLimit = 1
+    });
+
+    // Security middleware (order matters: rate limiting runs early, before everything heavy).
     app.UseMiddleware<SecurityHeadersMiddleware>();
-    app.UseMiddleware<RateLimitingMiddleware>();
+    app.UseRateLimiter();
 
     var corsOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? ["http://localhost:5173"];
     app.UseCors(policy => policy

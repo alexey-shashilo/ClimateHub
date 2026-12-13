@@ -1,199 +1,285 @@
-using System.Text;
+using System.Globalization;
+using System.Net;
+using System.Security.Claims;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using ClimateHub.Api;
+using ClimateHub.Api.Endpoints;
+using ClimateHub.Infrastructure.InternalEvents;
+using ClimateHub.Modules.Building.Domain.Aggregates;
+using ClimateHub.Modules.Building.Domain.Repositories;
+using ClimateHub.Modules.IAM.Domain;
+using ClimateHub.SharedKernel.Primitives;
 using DotNet.Testcontainers.Builders;
 using DotNet.Testcontainers.Containers;
-using Npgsql;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace ClimateHub.SseTests;
 
 [Trait("Category", "Component")]
 public class SseReplayTests : IAsyncLifetime
 {
-    private readonly IContainer _postgresContainer;
-    private string _connectionString = string.Empty;
-
-    public SseReplayTests()
-    {
-        _postgresContainer = new ContainerBuilder()
-            .WithImage("postgres:17-alpine")
-            .WithPortBinding(5432, true)
-            .WithEnvironment("POSTGRES_DB", "climate_hub_sse_test")
-            .WithEnvironment("POSTGRES_USER", "climate_hub")
-            .WithEnvironment("POSTGRES_PASSWORD", "climate_hub_sse_test")
-            .WithWaitStrategy(Wait.ForUnixContainer().UntilPortIsAvailable(5432))
-            .Build();
-    }
+    private const string All = "/api/v1/events/all";
+    private static readonly Guid UserId = Guid.NewGuid();
+    private readonly IContainer _postgres = new ContainerBuilder()
+        .WithImage("postgres:17-alpine")
+        .WithPortBinding(5432, true)
+        .WithEnvironment("POSTGRES_DB", "sse_test")
+        .WithEnvironment("POSTGRES_USER", "sse_test")
+        .WithEnvironment("POSTGRES_PASSWORD", "sse_test")
+        .WithWaitStrategy(Wait.ForUnixContainer().UntilCommandIsCompleted("pg_isready", "-h", "127.0.0.1", "-U", "sse_test"))
+        .Build();
+    private readonly Room _room = Room.Create(FloorId.From(Guid.NewGuid()), BuildingId.From(Guid.NewGuid()), "Room");
+    private readonly Guid _otherBuilding = Guid.NewGuid();
+    private DbContextOptions<InternalEventsDbContext> _dbOptions = null!;
+    private WebApplication _app = null!;
+    private HttpClient _client = null!;
 
     public async Task InitializeAsync()
     {
-        await _postgresContainer.StartAsync();
-        _connectionString =
-            $"Host={_postgresContainer.Hostname};" +
-            $"Port={_postgresContainer.GetMappedPublicPort(5432)};" +
-            $"Database=climate_hub_sse_test;Username=climate_hub;Password=climate_hub_sse_test;";
-        await CreateSseEventTable();
+        await _postgres.StartAsync();
+        var connectionString = $"Host={_postgres.Hostname};Port={_postgres.GetMappedPublicPort(5432)};" +
+            "Database=sse_test;Username=sse_test;Password=sse_test";
+        _dbOptions = new DbContextOptionsBuilder<InternalEventsDbContext>().UseNpgsql(connectionString).Options;
+        await using var producerDb = new InternalEventsDbContext(_dbOptions);
+        await producerDb.Database.MigrateAsync();
+
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.SetMinimumLevel(LogLevel.Warning);
+        builder.WebHost.UseKestrel().UseUrls("http://127.0.0.1:0");
+        builder.Services.AddAuthentication("Test").AddScheme<AuthenticationSchemeOptions, TestAuth>("Test", _ => { });
+        builder.Services.AddAuthorization();
+        builder.Services.AddClimateHubRateLimiting();
+        builder.Services.AddDbContext<InternalEventsDbContext>(options => options.UseNpgsql(connectionString));
+        builder.Services.AddScoped<SseEventLogRepository>();
+        builder.Services.AddScoped<InternalEventOutboxRepository>();
+        builder.Services.AddScoped<InternalEventInboxRepository>();
+        builder.Services.Configure<InternalEventsOptions>(options => options.PollingIntervalMs = 50);
+        builder.Services.AddSingleton<InternalEventDispatcher>();
+        builder.Services.AddHostedService<InternalEventOutboxWorker>();
+        builder.Services.AddSingleton<IBuildingAccessGrantRepository>(new TestGrants(_room.BuildingId.Value));
+        builder.Services.AddSingleton<IRoomRepository>(new TestRooms(_room));
+
+        _app = builder.Build();
+        _app.UseRateLimiter();
+        _app.MapSseEndpoints();
+        await _app.StartAsync();
+        _client = new HttpClient { BaseAddress = new Uri(_app.Urls.Single()) };
     }
 
     public async Task DisposeAsync()
     {
-        await _postgresContainer.DisposeAsync();
-    }
-
-    [Fact]
-    public async Task ReconnectWithLastEventId_ReceivesMissedEventsInOrder()
-    {
-        var eventAId = await InsertEvent("event-stream-1", "event-A", "data-A");
-        await InsertEvent("event-stream-1", "event-B", "data-B");
-        await InsertEvent("event-stream-1", "event-C", "data-C");
-
-        var eventsAfterA = await GetEventsSince("event-stream-1", eventAId);
-        Assert.Equal(2, eventsAfterA.Count);
-        Assert.Equal("event-B", eventsAfterA[0].eventType);
-        Assert.Equal("event-C", eventsAfterA[1].eventType);
-    }
-
-    [Fact]
-    public async Task ReconnectWithLastEventId_IncludesCorrectId()
-    {
-        var eventAId = await InsertEvent("event-stream-2", "start", "data-start");
-        var eventBId = await InsertEvent("event-stream-2", "middle", "data-middle");
-        await InsertEvent("event-stream-2", "end", "data-end");
-
-        var eventsSinceB = await GetEventsSince("event-stream-2", eventBId);
-        Assert.Single(eventsSinceB);
-        Assert.Equal("end", eventsSinceB[0].eventType);
-    }
-
-    [Fact]
-    public async Task DuplicateEventId_HandledGracefully()
-    {
-        var id1 = await InsertEventWithId("event-stream-3", "dup-test", "first", "dup-id-001");
-        var id2 = await InsertEventWithId("event-stream-3", "dup-test", "second", "dup-id-001");
-
-        Assert.Equal(id1, id2);
-    }
-
-    [Fact]
-    public async Task RetentionGap_DoesNotBlockReplay()
-    {
-        await InsertEvent("event-stream-4", "old-event", "old-data");
-        var middleId = await InsertEvent("event-stream-4", "middle-event", "middle-data");
-        await CleanupOldEvents("event-stream-4", "1970-01-01T00:00:00Z");
-        var afterCleanup = await InsertEvent("event-stream-4", "new-event", "new-data");
-
-        var events = await GetEventsSince("event-stream-4", middleId);
-        Assert.NotEmpty(events);
-    }
-
-    [Fact]
-    public async Task Cleanup_RemovesOldEvents()
-    {
-        var oldId = await InsertEvent("event-stream-5", "old", "old-data");
-        await InsertEvent("event-stream-5", "new", "new-data");
-
-        await CleanupEventsOlderThan("event-stream-5", TimeSpan.FromDays(1));
-
-        var events = await GetEventsSince("event-stream-5", oldId);
-        Assert.NotEmpty(events);
-    }
-
-    private async Task<int> InsertEvent(string streamId, string eventType, string data)
-    {
-        await using var conn = new NpgsqlConnection(_connectionString);
-        await conn.OpenAsync();
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            INSERT INTO sse_events (stream_id, event_type, event_data, created_at)
-            VALUES (@streamId, @eventType, @data, NOW() AT TIME ZONE 'UTC')
-            RETURNING id
-            """;
-        cmd.Parameters.AddWithValue("@streamId", streamId);
-        cmd.Parameters.AddWithValue("@eventType", eventType);
-        cmd.Parameters.AddWithValue("@data", data);
-        var result = await cmd.ExecuteScalarAsync();
-        return Convert.ToInt32(result);
-    }
-
-    private async Task<int> InsertEventWithId(string streamId, string eventType, string data, string eventId)
-    {
-        await using var conn = new NpgsqlConnection(_connectionString);
-        await conn.OpenAsync();
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            INSERT INTO sse_events (stream_id, event_type, event_data, event_id, created_at)
-            VALUES (@streamId, @eventType, @data, @eventId, NOW() AT TIME ZONE 'UTC')
-            ON CONFLICT (stream_id, event_id) DO UPDATE SET created_at = NOW() AT TIME ZONE 'UTC'
-            RETURNING id
-            """;
-        cmd.Parameters.AddWithValue("@streamId", streamId);
-        cmd.Parameters.AddWithValue("@eventType", eventType);
-        cmd.Parameters.AddWithValue("@data", data);
-        cmd.Parameters.AddWithValue("@eventId", eventId);
-        var result = await cmd.ExecuteScalarAsync();
-        return Convert.ToInt32(result);
-    }
-
-    private async Task<List<(int id, string eventType, string data)>> GetEventsSince(string streamId, int lastEventId)
-    {
-        var events = new List<(int id, string eventType, string data)>();
-        await using var conn = new NpgsqlConnection(_connectionString);
-        await conn.OpenAsync();
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            SELECT id, event_type, event_data
-            FROM sse_events
-            WHERE stream_id = @streamId AND id > @lastEventId
-            ORDER BY id ASC
-            """;
-        cmd.Parameters.AddWithValue("@streamId", streamId);
-        cmd.Parameters.AddWithValue("@lastEventId", lastEventId);
-        await using var reader = await cmd.ExecuteReaderAsync();
-        while (await reader.ReadAsync())
+        _client?.Dispose();
+        if (_app is not null)
         {
-            events.Add((reader.GetInt32(0), reader.GetString(1), reader.GetString(2)));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await _app.StopAsync(timeout.Token);
+            await _app.DisposeAsync();
         }
-        return events;
+        await _postgres.DisposeAsync();
     }
 
-    private async Task CleanupOldEvents(string streamId, string beforeTimestamp)
+    [Fact]
+    public async Task LiveStreamTailsOutboxFromSeparateConnectionAndPreservesGroupedEnvelope()
     {
-        await using var conn = new NpgsqlConnection(_connectionString);
-        await conn.OpenAsync();
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM sse_events WHERE stream_id = @streamId AND created_at < @before";
-        cmd.Parameters.AddWithValue("@streamId", streamId);
-        cmd.Parameters.AddWithValue("@before", DateTime.Parse(beforeTimestamp));
-        await cmd.ExecuteNonQueryAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = timeout.Token;
+        await AppendAsync("environment.updated", _room.BuildingId.Value, _room.Id.Value, ct);
+
+        using var response = await OpenAsync(All, ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("text/event-stream", response.Content.Headers.ContentType?.MediaType);
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(ct));
+        Assert.Equal(": connected", await reader.ReadLineAsync(ct));
+
+        // No API service scope or in-memory bus is used by this producer.
+        await using var producerDb = new InternalEventsDbContext(_dbOptions);
+        var outbox = new InternalEventOutboxRepository(producerDb);
+        await outbox.CreateAsync("environment.state.changed", "room", null, _otherBuilding, _room.Id.Value,
+            new { value = 99 }, null, null, null, ct: ct);
+        await outbox.CreateAsync("environment.state.changed", "room", null, _room.BuildingId.Value, _room.Id.Value,
+            new { value = 23, note = "line 1\nline 2" }, null, "correlation", "causation", ct: ct);
+        await outbox.CreateAsync("command.terminal", "command", null, _room.BuildingId.Value, _room.Id.Value,
+            new { status = "Succeeded" }, null, null, null, ct: ct);
+
+        var evt = await ReadEventAsync(reader, ct);
+        Assert.Equal("environment", evt.Name);
+        Assert.Equal("environment.state.changed", evt.Payload.GetProperty("type").GetString());
+        Assert.Equal(_room.Id.Value, evt.Payload.GetProperty("roomId").GetGuid());
+        Assert.Equal("correlation", evt.Payload.GetProperty("correlationId").GetString());
+        Assert.Equal("causation", evt.Payload.GetProperty("causationId").GetString());
+        Assert.Equal(23, evt.Payload.GetProperty("data").GetProperty("value").GetInt32());
+        Assert.Equal("line 1\nline 2", evt.Payload.GetProperty("data").GetProperty("note").GetString());
+
+        var command = await ReadEventAsync(reader, ct);
+        Assert.Equal("command", command.Name);
+        Assert.True(command.Id > evt.Id);
     }
 
-    private async Task CleanupEventsOlderThan(string streamId, TimeSpan age)
+    [Fact]
+    public async Task ReplayIsExclusiveAndScopedToGrantedBuildingAndRoom()
     {
-        await using var conn = new NpgsqlConnection(_connectionString);
-        await conn.OpenAsync();
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM sse_events WHERE stream_id = @streamId AND created_at < NOW() - @age";
-        cmd.Parameters.AddWithValue("@streamId", streamId);
-        cmd.Parameters.AddWithValue("@age", age);
-        await cmd.ExecuteNonQueryAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = timeout.Token;
+        var resume = await AppendAsync("environment.updated", _room.BuildingId.Value, _room.Id.Value, ct);
+        var otherRoom = await AppendAsync("need.detected", _room.BuildingId.Value, Guid.NewGuid(), ct);
+        await AppendAsync("environment.updated", _otherBuilding, _room.Id.Value, ct);
+        await AppendAsync("environment.updated", null, _room.Id.Value, ct);
+        var match = await AppendAsync("environment.state.changed", _room.BuildingId.Value, _room.Id.Value, ct);
+
+        using var all = await OpenAsync(All, ct, resume.ToString(CultureInfo.InvariantCulture));
+        using var allReader = new StreamReader(await all.Content.ReadAsStreamAsync(ct));
+        var need = await ReadEventAsync(allReader, ct);
+        Assert.Equal(otherRoom, need.Id);
+        Assert.Equal("need", need.Name);
+        Assert.Equal(match, (await ReadEventAsync(allReader, ct)).Id);
+
+        using var room = await OpenAsync($"/api/v1/events/environment/{_room.Id.Value}", ct,
+            resume.ToString(CultureInfo.InvariantCulture));
+        using var roomReader = new StreamReader(await room.Content.ReadAsStreamAsync(ct));
+        var evt = await ReadEventAsync(roomReader, ct);
+        Assert.Equal(match, evt.Id);
+        Assert.Equal("environment.updated", evt.Name);
     }
 
-    private async Task CreateSseEventTable()
+    [Fact]
+    public async Task AuthorizationAndInvalidCursorAreRejectedBeforeOpeningStream()
     {
-        await using var conn = new NpgsqlConnection(_connectionString);
-        await conn.OpenAsync();
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            CREATE TABLE IF NOT EXISTS sse_events (
-                id SERIAL PRIMARY KEY,
-                stream_id TEXT NOT NULL,
-                event_type TEXT NOT NULL,
-                event_data TEXT NOT NULL,
-                event_id TEXT,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                UNIQUE (stream_id, event_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_sse_events_stream_seq
-                ON sse_events (stream_id, id);
-            """;
-        await cmd.ExecuteNonQueryAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = timeout.Token;
+        using var anonymous = await OpenAsync(All, ct, user: null);
+        Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+        using var noPermission = await OpenAsync(All, ct, user: "without-permission");
+        Assert.Equal(HttpStatusCode.Forbidden, noPermission.StatusCode);
+        using var noGrant = await OpenAsync($"/api/v1/events/environment/{_room.Id.Value}", ct, user: "without-grant");
+        Assert.Equal(HttpStatusCode.Forbidden, noGrant.StatusCode);
+        using var invalid = await OpenAsync(All, ct, "99999999999999999999");
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+    }
+
+    [Fact]
+    public async Task RoomStreamClosesWhenBuildingGrantIsRevoked()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = timeout.Token;
+        using var response = await OpenAsync($"/api/v1/events/environment/{_room.Id.Value}", ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(ct));
+        Assert.Equal(": connected", await reader.ReadLineAsync(ct));
+        Assert.Equal("", await reader.ReadLineAsync(ct));
+
+        await _app.Services.GetRequiredService<IBuildingAccessGrantRepository>()
+            .RemoveAsync(UserId, _room.BuildingId.Value, ct);
+        await AppendAsync("environment.updated", _room.BuildingId.Value, _room.Id.Value, ct);
+
+        Assert.Null(await reader.ReadLineAsync(ct));
+    }
+
+    [Fact]
+    public async Task ConcurrentDuplicateAppendsKeepOneCursorAndCleanupAllowsReplayAcrossGaps()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = timeout.Token;
+        var eventId = Guid.NewGuid();
+        async Task<long> AppendDuplicateAsync()
+        {
+            await using var db = new InternalEventsDbContext(_dbOptions);
+            return await new SseEventLogRepository(db).AppendAsync(eventId, "environment.updated",
+                _room.BuildingId.Value, _room.Id.Value, null, DateTimeOffset.UtcNow.AddDays(-2), ct);
+        }
+
+        var ids = await Task.WhenAll(AppendDuplicateAsync(), AppendDuplicateAsync());
+        Assert.Equal(ids[0], ids[1]);
+        var latest = await AppendAsync("environment.updated", _room.BuildingId.Value, _room.Id.Value, ct);
+        await using var db = new InternalEventsDbContext(_dbOptions);
+        var repo = new SseEventLogRepository(db);
+        await repo.CleanupAsync(TimeSpan.FromDays(1), ct);
+        Assert.Equal(latest, Assert.Single(await repo.GetScopedEventsAsync([_room.BuildingId.Value], null, 0, 100, ct)).Id);
+        Assert.Equal(latest, Assert.Single(await repo.GetScopedEventsAsync([_room.BuildingId.Value], null, ids[0], 100, ct)).Id);
+    }
+
+    private async Task<long> AppendAsync(string type, Guid? buildingId, Guid? roomId, CancellationToken ct)
+    {
+        await using var db = new InternalEventsDbContext(_dbOptions);
+        return await new SseEventLogRepository(db).AppendAsync(Guid.NewGuid(), type, buildingId, roomId,
+            null, DateTimeOffset.UtcNow, ct);
+    }
+
+    private async Task<HttpResponseMessage> OpenAsync(string path, CancellationToken ct,
+        string? lastId = null, string? user = "authorized")
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        if (user is not null)
+            request.Headers.Add("X-Test-User", user);
+        if (lastId is not null)
+            request.Headers.Add("Last-Event-ID", lastId);
+        return await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+    }
+
+    private static async Task<(long Id, string Name, JsonElement Payload)> ReadEventAsync(StreamReader reader, CancellationToken ct)
+    {
+        string? line;
+        do { line = await reader.ReadLineAsync(ct); } while (line is not null && (line.Length == 0 || line.StartsWith(':')));
+        Assert.NotNull(line);
+        Assert.StartsWith("id: ", line);
+        var id = long.Parse(line[4..], CultureInfo.InvariantCulture);
+        var name = await reader.ReadLineAsync(ct);
+        var data = await reader.ReadLineAsync(ct);
+        Assert.StartsWith("event: ", name);
+        Assert.StartsWith("data: ", data);
+        Assert.Equal("", await reader.ReadLineAsync(ct));
+        using var json = JsonDocument.Parse(data![6..]);
+        return (id, name![7..], json.RootElement.Clone());
+    }
+
+    private sealed class TestAuth(IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder)
+        : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
+    {
+        protected override Task<AuthenticateResult> HandleAuthenticateAsync()
+        {
+            var user = Request.Headers["X-Test-User"].ToString();
+            if (user.Length == 0)
+                return Task.FromResult(AuthenticateResult.NoResult());
+            var claims = new List<Claim> { new(ClaimTypes.NameIdentifier,
+                user == "without-grant" ? Guid.NewGuid().ToString() : UserId.ToString()) };
+            if (user != "without-permission")
+                claims.Add(new Claim("permission", "sse_subscribe"));
+            return Task.FromResult(AuthenticateResult.Success(
+                new AuthenticationTicket(new ClaimsPrincipal(new ClaimsIdentity(claims, Scheme.Name)), Scheme.Name)));
+        }
+    }
+
+    private sealed class TestGrants(Guid buildingId) : IBuildingAccessGrantRepository
+    {
+        private volatile bool _revoked;
+        public Task<List<BuildingAccessGrant>> GetByUserIdAsync(Guid userId, CancellationToken ct = default)
+            => Task.FromResult<List<BuildingAccessGrant>>(!_revoked && userId == UserId ? [new(userId, buildingId, userId)] : []);
+        public Task<bool> HasAccessAsync(Guid userId, Guid requestedBuildingId, CancellationToken ct = default)
+            => Task.FromResult(!_revoked && userId == UserId && requestedBuildingId == buildingId);
+        public Task<List<BuildingAccessGrant>> GetByBuildingIdAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task AddAsync(BuildingAccessGrant grant, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task RemoveAsync(Guid userId, Guid id, CancellationToken ct = default)
+        {
+            if (userId == UserId && id == buildingId)
+                _revoked = true;
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class TestRooms(Room room) : IRoomRepository
+    {
+        public Task<Room?> GetByIdAsync(RoomId id, CancellationToken ct = default) => Task.FromResult(id == room.Id ? room : null);
+        public Task<bool> ExistsAsync(RoomId id, CancellationToken ct = default) => Task.FromResult(id == room.Id);
+        public Task AddAsync(Room entity, CancellationToken ct = default) => throw new NotSupportedException();
+        public void Update(Room entity) => throw new NotSupportedException();
+        public void Remove(Room entity) => throw new NotSupportedException();
+        public Task UpdateAndSaveAsync(Room entity, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task RemoveAndSaveAsync(Room entity, CancellationToken ct = default) => throw new NotSupportedException();
     }
 }

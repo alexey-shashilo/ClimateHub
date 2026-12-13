@@ -50,12 +50,12 @@ public class RoomEnvironmentStateChangedHandler
 
 public record RoomEnvironmentStateChangedEvent(
     string EventId,
-    BuildingId BuildingId,
+    BuildingId? BuildingId,
     RoomId RoomId,
     IReadOnlyCollection<string> ChangedParameters,
     DateTimeOffset MeasuredAt,
     DateTimeOffset ReceivedAt,
-    DeviceId SourceDeviceId,
+    DeviceId? SourceDeviceId,
     DateTimeOffset OccurredAt,
     string? CorrelationId = null,
     string? CausationId = null,

@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
@@ -51,6 +52,34 @@ public class InternalEventOutboxRepository
         await _ctx.InternalEventOutbox.AddAsync(entity, ct);
         await _ctx.SaveChangesAsync(ct);
         return eventId;
+    }
+
+    /// <summary>Enqueues in the caller's PostgreSQL transaction without committing it.</summary>
+    public async Task<Guid> CreateInTransactionAsync(
+        DbTransaction transaction,
+        string eventType,
+        string aggregateType,
+        string? aggregateId,
+        Guid? buildingId,
+        Guid? roomId,
+        object? payload,
+        Dictionary<string, string>? headers,
+        string? correlationId,
+        string? causationId,
+        DateTimeOffset? occurredAt = null,
+        CancellationToken ct = default)
+    {
+        var connection = transaction.Connection ?? throw new InvalidOperationException("The outbox requires an active transaction.");
+        // A separate context keeps the scoped repository's connection and tracking untouched.
+        var options = new DbContextOptionsBuilder<InternalEventsDbContext>()
+            .UseNpgsql(connection, contextOwnsConnection: false)
+            .Options;
+        await using var context = new InternalEventsDbContext(options);
+        await context.Database.UseTransactionAsync(transaction, ct);
+
+        return await new InternalEventOutboxRepository(context).CreateAsync(
+            eventType, aggregateType, aggregateId, buildingId, roomId, payload, headers,
+            correlationId, causationId, occurredAt, ct);
     }
 
     public async Task<List<InternalEventOutbox>> GetPendingAsync(int batchSize, CancellationToken ct = default)

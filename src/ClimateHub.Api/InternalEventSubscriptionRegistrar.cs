@@ -1,5 +1,6 @@
 using System.Text.Json;
 using ClimateHub.Infrastructure.InternalEvents;
+using ClimateHub.Modules.EngineeringSystems.Contracts;
 using ClimateHub.Modules.Needs.Infrastructure;
 using ClimateHub.SharedKernel.Primitives;
 using Microsoft.Extensions.DependencyInjection;
@@ -10,7 +11,7 @@ namespace ClimateHub.Api;
 
 /// <summary>
 /// Registers internal event dispatch subscriptions for the in-process aggregate engines
-/// (Need evaluation and Climate planning). Subscribers are resolved lazily per event scope
+/// (Need evaluation, Climate planning and EngineeringSystems). Subscribers are resolved lazily per event scope
 /// so scoped repositories remain valid. Events are delivered through the persistent
 /// internal-event outbox so producers (e.g. Device Gateway) and consumers (API) may run
 /// in separate processes.
@@ -44,6 +45,28 @@ public class InternalEventSubscriptionRegistrar : IHostedService
             }
         });
 
+        dispatcher.Subscribe("command.terminal", async (envelope, ct) =>
+        {
+            var terminal = ParseCommandTerminal(envelope);
+            if (terminal is null)
+            {
+                _logger.LogWarning("Invalid command.terminal payload for internal event {EventId}", envelope.EventId);
+                return;
+            }
+
+            using var scope = _scopeFactory.CreateScope();
+            var engineering = scope.ServiceProvider.GetRequiredService<IEngineeringSystemsModule>();
+            await engineering.NotifyCommandTerminalAsync(terminal.CommandId, terminal.Status, ct);
+
+            var handler = scope.ServiceProvider.GetRequiredService<CommandTerminalEventHandlers>();
+            await handler.HandleCommandTerminalEventAsync(
+                ClimateHub.Modules.Commands.Domain.CommandId.From(terminal.CommandId),
+                terminal.Status,
+                terminal.NeedId,
+                terminal.BuildingId,
+                ct);
+        });
+
         _logger.LogInformation("Internal event subscriptions registered");
         return Task.CompletedTask;
     }
@@ -54,10 +77,17 @@ public class InternalEventSubscriptionRegistrar : IHostedService
     {
         if (envelope.RoomId is null) return null;
 
-        var buildingId = envelope.BuildingId.HasValue ? BuildingId.From(envelope.BuildingId.Value) : BuildingId.From(Guid.Empty);
+        // The building identity is taken from the durable envelope (the gateway always stamps it
+        // from the MQTT topic). Null when genuinely absent — Guid.Empty is never used as a
+        // sentinel for a building-scoped event.
+        BuildingId? buildingId = envelope.BuildingId.HasValue
+            ? BuildingId.From(envelope.BuildingId.Value)
+            : null;
+
         var changed = new List<string>();
         var measuredAt = envelope.OccurredAt;
         var receivedAt = envelope.OccurredAt;
+        DeviceId? sourceDeviceId = null;
 
         if (!string.IsNullOrWhiteSpace(envelope.Payload))
         {
@@ -86,6 +116,10 @@ public class InternalEventSubscriptionRegistrar : IHostedService
                 if (doc.RootElement.TryGetProperty("received_at", out var rs) &&
                     DateTimeOffset.TryParse(rs.GetString(), out var parsedRs))
                     receivedAt = parsedRs;
+                if (doc.RootElement.TryGetProperty("sourceDeviceId", out var sd)
+                    && sd.ValueKind == JsonValueKind.String
+                    && Guid.TryParse(sd.GetString(), out var sdGuid))
+                    sourceDeviceId = DeviceId.From(sdGuid);
             }
             catch (JsonException)
             {
@@ -100,9 +134,59 @@ public class InternalEventSubscriptionRegistrar : IHostedService
             changed,
             measuredAt,
             receivedAt,
-            DeviceId.From(Guid.Empty),
+            sourceDeviceId,
             envelope.OccurredAt,
             envelope.CorrelationId,
             envelope.CausationId);
     }
+
+    private static CommandTerminalEvent? ParseCommandTerminal(InternalEventEnvelope envelope)
+    {
+        if (string.IsNullOrWhiteSpace(envelope.Payload))
+            return null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(envelope.Payload);
+            var root = doc.RootElement;
+
+            if (root.ValueKind != JsonValueKind.Object
+                || !Guid.TryParse(ReadString(root, "command_id", "commandId"), out var cmdGuid)
+                || cmdGuid == Guid.Empty)
+                return null;
+
+            var status = ReadString(root, "status");
+            if (status is not ("Succeeded" or "Failed" or "Cancelled" or "TimedOut"
+                or "Rejected" or "Expired" or "Superseded"))
+                return null;
+
+            var needId = ReadString(root, "need_id", "needId");
+            var buildingId = envelope.BuildingId;
+            if (buildingId is null && Guid.TryParse(ReadString(root, "building_id", "buildingId"), out var bg))
+                buildingId = bg;
+
+            return new CommandTerminalEvent(
+                cmdGuid, status, needId, buildingId, envelope.CorrelationId);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string? ReadString(JsonElement root, string name, string? legacyName = null)
+    {
+        if (root.TryGetProperty(name, out var value))
+            return value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+        return legacyName is not null && root.TryGetProperty(legacyName, out value)
+            && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+    }
 }
+
+public record CommandTerminalEvent(
+    Guid CommandId,
+    string Status,
+    string? NeedId,
+    Guid? BuildingId,
+    string? CorrelationId);

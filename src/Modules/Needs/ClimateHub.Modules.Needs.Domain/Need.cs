@@ -93,7 +93,12 @@ public class Need : Entity<NeedId>, IAggregateRoot
         new(NeedId.New(), buildingId, roomId, type, severity, min, max, preferred,
             currentValue, deviation, parameterCode, mode, policyVersion);
 
-    public void BeginPlanning() { Transition(NeedStatus.Planning); PlanningAttemptCount++; }
+    public void BeginPlanning(ControlMode? currentMode = null)
+    {
+        Transition(NeedStatus.Planning);
+        if (currentMode.HasValue) Mode = currentMode.Value;
+        PlanningAttemptCount++;
+    }
 
     public void MarkPlanned(DeviceId deviceId, string capabilityCode, CommandId? commandId = null)
     {
@@ -111,6 +116,16 @@ public class Need : Entity<NeedId>, IAggregateRoot
         ActiveCommandPlanId = commandPlanId;
     }
 
+    public void ResetPlanningWithoutDispatch()
+    {
+        if (ActiveCommandId is not null || Status is not (NeedStatus.Detected or NeedStatus.Planning or NeedStatus.Planned))
+            throw new InvalidOperationException("Need is not eligible to retry planning");
+        ActiveCommandPlanId = null;
+        Status = NeedStatus.Detected;
+        PlanningFailureCode = null;
+        Version++;
+    }
+
     public void MarkExecuting(CommandId commandId)
     {
         Transition(NeedStatus.Executing);
@@ -123,6 +138,19 @@ public class Need : Entity<NeedId>, IAggregateRoot
     {
         Transition(NeedStatus.WaitingForEffect);
         EffectEvaluationDueAt = DateTimeOffset.UtcNow.Add(effectEvaluationDelay);
+    }
+
+    public void WaitForClimateEffect(TimeSpan effectEvaluationDelay)
+    {
+        if (ActiveCommandPlanId is null)
+            throw new InvalidOperationException("Need must have a linked Climate plan");
+        WaitForEffect(effectEvaluationDelay);
+    }
+
+    public void RecordEffectMeasurement(double value, double deviation, NeedSeverity severity, DateTimeOffset measuredAt)
+    {
+        UpdateEvaluation(value, deviation, severity);
+        SourceMeasuredAt = measuredAt;
     }
 
     public void Satisfy()
@@ -200,9 +228,18 @@ public class Need : Entity<NeedId>, IAggregateRoot
         StableSince ??= DateTimeOffset.UtcNow;
     }
 
+    public void SetStableSince(DateTimeOffset observedAt)
+    {
+        if (StableSince is not null) return;
+        StableSince = observedAt;
+        Version++;
+    }
+
     public void ClearStableSince()
     {
+        if (StableSince is null) return;
         StableSince = null;
+        Version++;
     }
 
     public void SetCooldown(TimeSpan duration)
@@ -240,12 +277,15 @@ public class Need : Entity<NeedId>, IAggregateRoot
     private static bool IsValid(NeedStatus from, NeedStatus to) => (from, to) switch
     {
         (NeedStatus.Detected, NeedStatus.Planning) => true,
+        (NeedStatus.Detected, NeedStatus.WaitingForEffect) => true,
+        (NeedStatus.Detected, NeedStatus.Blocked) => true,
         (NeedStatus.Detected, NeedStatus.Cancelled) => true,
         (NeedStatus.Detected, NeedStatus.Satisfied) => true,
         (NeedStatus.Planning, NeedStatus.Planned) => true,
         (NeedStatus.Planning, NeedStatus.Blocked) => true,
         (NeedStatus.Planning, NeedStatus.Cancelled) => true,
         (NeedStatus.Planned, NeedStatus.Executing) => true,
+        (NeedStatus.Planned, NeedStatus.WaitingForEffect) => true,
         (NeedStatus.Planned, NeedStatus.Blocked) => true,
         (NeedStatus.Planned, NeedStatus.Cancelled) => true,
         (NeedStatus.Executing, NeedStatus.WaitingForEffect) => true,

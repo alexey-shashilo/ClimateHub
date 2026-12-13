@@ -4,6 +4,7 @@ using ClimateHub.Modules.Climate.Domain;
 using ClimateHub.Modules.Climate.Domain.ClimateGoals;
 using ClimateHub.Modules.Climate.Domain.ClimatePlans;
 using ClimateHub.Modules.Climate.Domain.Repositories;
+using ClimateHub.Modules.EngineeringSystems.Contracts;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -74,49 +75,56 @@ public class ClimateReconciliationWorker : BackgroundService
         var effectEvaluator = scope.ServiceProvider.GetRequiredService<ClimatePlanEffectEvaluator>();
         var opts = _options.Value;
 
+        var engineering = scope.ServiceProvider.GetRequiredService<IEngineeringSystemsModule>();
+        var activePlans = await planRepo.GetActivePlansAsync(ct);
+        foreach (var plan in activePlans)
+        {
+            if (!await ReconcileDispatchAsync(plan, engineering, opts.SubPlanStaleThreshold, ct))
+                continue;
+
+            var goal = await goalRepo.GetByIdAsync(plan.GoalId, ct);
+            if (goal?.ActiveClimatePlanId == plan.Id)
+            {
+                if (plan.Status == ClimatePlanStatus.WaitingForEffect && goal.Status == GoalStatus.Executing)
+                    goal.WaitForEffect();
+                else if (plan.Status == ClimatePlanStatus.Failed)
+                    goal.Fail();
+            }
+            await planRepo.UpdateAsync(plan, ct);
+            if (plan.Status == ClimatePlanStatus.Failed)
+            {
+                await ReleasePlanResources(plan, resourceRepo, ct);
+                await planRepo.UpdateAsync(plan, ct);
+                await eventPublisher.PublishPlanEventAsync("climate.plan.failed", plan, ct: ct);
+            }
+            else if (plan.FailureCode == ClimateErrors.DispatchUncertain)
+                _logger.LogWarning("Climate plan {PlanId} is held for review: {Reason}", plan.Id, plan.FailureReason);
+        }
+
         await effectEvaluator.EvaluateEffectAsync(ct);
 
         var duePlans = await planRepo.GetDueForEffectAsync(opts.MaximumEffectWaitDuration, ct);
         foreach (var plan in duePlans)
         {
-            if (plan.Status == ClimatePlanStatus.WaitingForEffect && plan.WaitingForEffectAt.HasValue)
+            if (plan.Status == ClimatePlanStatus.WaitingForEffect && plan.WaitingForEffectAt.HasValue
+                && plan.HasConfirmedDispatch)
             {
                 var elapsed = DateTimeOffset.UtcNow - plan.WaitingForEffectAt.Value;
                 if (elapsed >= opts.MaximumEffectWaitDuration)
                 {
                     _logger.LogWarning("Effect timeout for plan {PlanId} after {Elapsed}", plan.Id, elapsed);
                     plan.Fail(ClimateErrors.EffectNotObserved, $"No environmental effect observed within {opts.MaximumEffectWaitDuration.TotalMinutes} minutes");
-                    await planRepo.UpdateAsync(plan, ct);
-                    await eventPublisher.PublishPlanEventAsync("climate.effect.timeout", plan, ct: ct);
-                    await eventPublisher.PublishPlanEventAsync("climate.plan.failed", plan, ct: ct);
-
-                    await ReleasePlanResources(plan, resourceRepo, ct);
-
                     var goal = await goalRepo.GetByIdAsync(plan.GoalId, ct);
-                    if (goal is not null && goal.Status != GoalStatus.Satisfied && goal.Status != GoalStatus.Disabled)
+                    if (goal?.ActiveClimatePlanId == plan.Id && goal.Status == GoalStatus.WaitingForEffect)
                     {
                         goal.Block();
                         await goalRepo.UpdateAsync(goal, ct);
                         await eventPublisher.PublishGoalEventAsync("climate.goal.blocked", goal, ct: ct);
                     }
-                }
-            }
-        }
-
-        var activePlans = await planRepo.GetActivePlansAsync(ct);
-        foreach (var plan in activePlans)
-        {
-            foreach (var subPlan in plan.SubPlans)
-            {
-                if (subPlan.Status == SubPlanStatus.Executing && subPlan.StartedAt.HasValue)
-                {
-                    var elapsed = DateTimeOffset.UtcNow - subPlan.StartedAt.Value;
-                    if (elapsed > opts.SubPlanStaleThreshold && string.IsNullOrEmpty(subPlan.EngineeringCommandPlanId))
-                    {
-                        _logger.LogWarning("Stale sub-plan {SubPlanId} in plan {PlanId}", subPlan.Id, plan.Id);
-                        subPlan.MarkEngineeringFailed("STALE_SUB_PLAN");
-                        await planRepo.UpdateAsync(plan, ct);
-                    }
+                    await ReleasePlanResources(plan, resourceRepo, ct);
+                    await planRepo.UpdateAsync(plan, ct);
+                    await eventPublisher.PublishPlanEventAsync("climate.effect.timeout", plan, ct: ct);
+                    await eventPublisher.PublishPlanEventAsync("climate.plan.failed", plan, ct: ct);
                 }
             }
         }
@@ -130,6 +138,58 @@ public class ClimateReconciliationWorker : BackgroundService
                 _logger.LogDebug("Goal {GoalId} for room {RoomId} due for evaluation", goal.Id, goal.RoomId);
             }
         }
+    }
+
+    public static async Task<bool> ReconcileDispatchAsync(ClimatePlan plan, IEngineeringSystemsModule engineering,
+        TimeSpan staleThreshold, CancellationToken ct = default)
+    {
+        if (plan.Status is not (ClimatePlanStatus.Executing or ClimatePlanStatus.WaitingForEffect)
+            || plan.HasConfirmedDispatch)
+            return false;
+
+        var subPlans = plan.SubPlans.Where(sp => sp.PriorityCategory != "Blocked"
+            || sp.EngineeringCommandPlanId is not null || sp.StartedAt is not null).ToList();
+        if (subPlans.Count == 0)
+        {
+            plan.Fail(ClimateErrors.NoDispatch, "The plan contained no dispatchable sub-plans");
+            return true;
+        }
+
+        var confirmedFailures = new List<(EngineeringSubPlan Plan, string? Code)>();
+        foreach (var subPlan in subPlans)
+        {
+            var status = Guid.TryParse(subPlan.EngineeringCommandPlanId, out var id)
+                ? await engineering.GetCommandPlanStatusAsync(CommandPlanIdDto.From(id), ct)
+                : null;
+            if (status is { Status: "Failed", IsFailureConfirmed: true })
+            {
+                confirmedFailures.Add((subPlan, status.FailureCode));
+                continue;
+            }
+            // A missing link is not proof of no dispatch (including legacy Pending sub-plans).
+            if (status?.Status != "Succeeded")
+            {
+                if (plan.FailureCode == ClimateErrors.DispatchUncertain
+                    || DateTimeOffset.UtcNow - (plan.StartedAt ?? plan.CreatedAt) < staleThreshold)
+                    return false;
+                plan.HoldUncertainDispatch(ClimateErrors.DispatchUncertain,
+                    "Engineering dispatch could not be confirmed as succeeded; commands are not replayed");
+                return true;
+            }
+        }
+
+        if (confirmedFailures.Count > 0)
+        {
+            foreach (var (subPlan, code) in confirmedFailures)
+                subPlan.MarkEngineeringFailed(code);
+            plan.Fail(confirmedFailures[0].Code ?? "ENGINEERING_PLAN_FAILED", "Engineering reported a confirmed device failure");
+            return true;
+        }
+
+        foreach (var subPlan in subPlans)
+            subPlan.MarkEngineeringSucceeded();
+        plan.ConfirmDispatch();
+        return true;
     }
 
     private async Task ReleasePlanResources(ClimatePlan plan, IClimateResourceRepository resourceRepo, CancellationToken ct)

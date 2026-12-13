@@ -45,7 +45,7 @@ public class ClimatePlanEffectEvaluator
 
     public async Task EvaluatePlanEffectAsync(ClimatePlan plan, CancellationToken ct = default)
     {
-        if (plan.Status != ClimatePlanStatus.WaitingForEffect)
+        if (!plan.HasConfirmedDispatch)
             return;
 
         var goal = await _goalRepo.GetByIdAsync(plan.GoalId, ct);
@@ -70,18 +70,32 @@ public class ClimatePlanEffectEvaluator
         goal.UpdateCurrentConditions(
             tempParam?.Value, humParam?.Value, co2Param?.Value, illParam?.Value);
 
-        bool satisfied = IsGoalSatisfied(goal);
+        bool satisfied = plan.SubPlans.Where(sp => sp.Status == SubPlanStatus.EngineeringSucceeded)
+            .All(sp => sp.EngineeringCapabilityCode switch
+            {
+                "eng.co2.reduce" => co2Param is not null && IsUsable(co2Param, sp.StartedAt ?? plan.StartedAt)
+                    && co2Param.Value <= goal.TargetCo2Max + 50,
+                "eng.temperature.increase" or "eng.temperature.decrease" => tempParam is not null
+                    && IsUsable(tempParam, sp.StartedAt ?? plan.StartedAt)
+                    && tempParam.Value >= goal.TargetTemperatureMin - 0.5 && tempParam.Value <= goal.TargetTemperatureMax + 0.5,
+                "eng.humidity.increase" or "eng.humidity.decrease" => humParam is not null
+                    && IsUsable(humParam, sp.StartedAt ?? plan.StartedAt)
+                    && humParam.Value >= goal.TargetHumidityMin - 2 && humParam.Value <= goal.TargetHumidityMax + 2,
+                _ => false
+            });
 
         if (satisfied)
         {
-            goal.MarkSatisfied();
+            var ownsGoal = goal.ActiveClimatePlanId == plan.Id && goal.Status == GoalStatus.WaitingForEffect;
+            if (ownsGoal)
+                goal.MarkSatisfied();
             plan.Complete();
 
-            await _goalRepo.UpdateAsync(goal, ct);
-            await _planRepo.UpdateAsync(plan, ct);
             await ReleaseResourcesAsync(plan, ct);
+            await _planRepo.UpdateAsync(plan, ct);
 
-            await _eventPublisher.PublishGoalEventAsync("climate.goal.satisfied", goal, ct: ct);
+            if (ownsGoal)
+                await _eventPublisher.PublishGoalEventAsync("climate.goal.satisfied", goal, ct: ct);
             await _eventPublisher.PublishPlanEventAsync("climate.plan.completed", plan, ct: ct);
             _logger.LogInformation("Goal {GoalId} and Plan {PlanId} completed based on environment measurement",
                 goal.Id, plan.Id);
@@ -93,29 +107,10 @@ public class ClimatePlanEffectEvaluator
         }
     }
 
-    private static bool IsGoalSatisfied(ClimateGoal goal)
-    {
-        bool satisfied = true;
-
-        if (goal.CurrentCo2.HasValue && goal.CurrentCo2.Value > goal.TargetCo2Max + 50)
-            satisfied = false;
-
-        if (goal.CurrentTemperature.HasValue)
-        {
-            if (goal.CurrentTemperature.Value < goal.TargetTemperatureMin - 0.5 ||
-                goal.CurrentTemperature.Value > goal.TargetTemperatureMax + 0.5)
-                satisfied = false;
-        }
-
-        if (goal.CurrentHumidity.HasValue)
-        {
-            if (goal.CurrentHumidity.Value < goal.TargetHumidityMin - 2 ||
-                goal.CurrentHumidity.Value > goal.TargetHumidityMax + 2)
-                satisfied = false;
-        }
-
-        return satisfied;
-    }
+    private static bool IsUsable(ParameterStateDto parameter, DateTimeOffset? startedAt) =>
+        parameter.Quality is not ("sensorError" or "rejected" or "unknown")
+        && parameter.Value is double value && double.IsFinite(value)
+        && (startedAt is null || parameter.MeasuredAt >= startedAt);
 
     private async Task ReleaseResourcesAsync(ClimatePlan plan, CancellationToken ct)
     {

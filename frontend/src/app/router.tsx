@@ -1,5 +1,5 @@
 import { createBrowserRouter, Navigate } from 'react-router-dom';
-import { AppLayout } from '@shared/components/AppLayout';
+import { ProtectedLayout, SignInPage } from './SessionRoutes';
 import { BuildingOverviewPage } from '@pages/building-overview/BuildingOverviewPage';
 import { BuildingListPage } from '@pages/building-overview/BuildingListPage';
 import { RoomDetailsPage } from '@pages/room-details/RoomDetailsPage';
@@ -17,9 +17,10 @@ import { CommandPlansPage } from '@pages/command-plans/CommandPlansPage';
 import { CommandPlanDetailPage } from '@pages/command-plans/CommandPlanDetailPage';
 
 export const router = createBrowserRouter([
+  { path: '/login', element: <SignInPage /> },
   {
     path: '/',
-    element: <AppLayout />,
+    element: <ProtectedLayout />,
     children: [
       { index: true, element: <Navigate to="/buildings" replace /> },
       { path: 'buildings/:buildingId', element: <BuildingOverviewPage /> },

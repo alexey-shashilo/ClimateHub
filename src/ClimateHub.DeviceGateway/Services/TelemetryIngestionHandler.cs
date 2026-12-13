@@ -1,17 +1,16 @@
-using System.Diagnostics;
 using System.Text.Json;
 using ClimateHub.DeviceGateway.Contracts;
 using ClimateHub.Infrastructure.Events;
+using ClimateHub.Infrastructure.InternalEvents;
 using ClimateHub.Infrastructure.Observability;
 using ClimateHub.Modules.Building.Contracts;
 using ClimateHub.Modules.Devices.Contracts;
-using ClimateHub.Modules.Environment.Domain;
 using ClimateHub.Modules.Environment.Infrastructure;
 using ClimateHub.Modules.Environment.Infrastructure.Models;
 using ClimateHub.Modules.Environment.Infrastructure.Repositories;
-using ClimateHub.Modules.Environment.Infrastructure.Services;
 using ClimateHub.SharedKernel.Primitives;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Logging;
 
 namespace ClimateHub.DeviceGateway.Services;
@@ -22,9 +21,8 @@ public class TelemetryIngestionHandler
     private readonly IMessageInboxRepository _inboxRepository;
     private readonly IRoomEnvironmentStateRepository _stateRepository;
     private readonly ITelemetryOutboxRepository _outboxRepository;
-    private readonly IInfluxDbWriter _influxDbWriter;
     private readonly EnvironmentEventBus _eventBus;
-    private readonly ClimateHub.Infrastructure.InternalEvents.InternalEventOutboxRepository _internalOutbox;
+    private readonly InternalEventOutboxRepository _internalOutbox;
     private readonly IBuildingModule _buildingModule;
     private readonly IDevicesModule _devicesModule;
     private readonly ILogger<TelemetryIngestionHandler> _logger;
@@ -34,18 +32,16 @@ public class TelemetryIngestionHandler
         IMessageInboxRepository inboxRepository,
         IRoomEnvironmentStateRepository stateRepository,
         ITelemetryOutboxRepository outboxRepository,
-        IInfluxDbWriter influxDbWriter,
         IBuildingModule buildingModule,
         IDevicesModule devicesModule,
         EnvironmentEventBus eventBus,
-        ClimateHub.Infrastructure.InternalEvents.InternalEventOutboxRepository internalOutbox,
+        InternalEventOutboxRepository internalOutbox,
         ILogger<TelemetryIngestionHandler> logger)
     {
         _dbContext = dbContext;
         _inboxRepository = inboxRepository;
         _stateRepository = stateRepository;
         _outboxRepository = outboxRepository;
-        _influxDbWriter = influxDbWriter;
         _buildingModule = buildingModule;
         _devicesModule = devicesModule;
         _eventBus = eventBus;
@@ -144,7 +140,7 @@ public class TelemetryIngestionHandler
 
         // 9. Parse measurement values
         var measuredAt = DateTimeOffset.TryParse(envelope.MeasuredAt, out var parsedMeasuredAt)
-            ? parsedMeasuredAt
+            ? parsedMeasuredAt.ToUniversalTime()
             : DateTimeOffset.UtcNow;
 
         EnvironmentTelemetryPayload payload;
@@ -190,61 +186,31 @@ public class TelemetryIngestionHandler
         // 12. Determine quality
         var quality = Models.QualityClassifier.Classify(payload);
 
-        // Track changed parameters
         var changedParameters = new List<string>();
-
-        // 13. Atomic transaction: all persistence operations or none
         var now = DateTimeOffset.UtcNow;
-        await using var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken);
-        try
+        var stateChangedPayload = new
         {
-            if (payload.TemperatureC.HasValue)
+            buildingId = buildingId.ToString(),
+            roomId = roomId.Value.ToString(),
+            changedParameters,
+            measuredAt,
+            receivedAt = now,
+            sourceDeviceId = deviceId.ToString()
+        };
+
+        await using (var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken))
+        {
+            // Claim before any writes. The unique key also handles overlapping deliveries.
+            if (!await _inboxRepository.TryMarkProcessedAsync("mqtt", envelope.MessageId, deviceId.ToString(),
+                    envelope.BootId, envelope.SequenceNumber, cancellationToken))
             {
-                await _stateRepository.UpsertParameterAsync(new RoomParameterEntity
-                {
-                    RoomId = roomId.Value,
-                    Parameter = "temperature",
-                    Value = payload.TemperatureC,
-                    Unit = "celsius",
-                    MeasuredAt = measuredAt,
-                    ReceivedAt = now,
-                    Quality = quality,
-                    SourceDeviceId = deviceId
-                }, cancellationToken);
-                changedParameters.Add("temperature");
+                _logger.LogInformation("Duplicate message skipped: {MessageId}", envelope.MessageId);
+                return;
             }
 
-            if (payload.RelativeHumidityPct.HasValue)
-            {
-                await _stateRepository.UpsertParameterAsync(new RoomParameterEntity
-                {
-                    RoomId = roomId.Value,
-                    Parameter = "humidity",
-                    Value = payload.RelativeHumidityPct,
-                    Unit = "percent",
-                    MeasuredAt = measuredAt,
-                    ReceivedAt = now,
-                    Quality = quality,
-                    SourceDeviceId = deviceId
-                }, cancellationToken);
-                changedParameters.Add("humidity");
-            }
-
-            if (payload.Co2Ppm.HasValue)
-            {
-                await _stateRepository.UpsertParameterAsync(new RoomParameterEntity
-                {
-                    RoomId = roomId.Value,
-                    Parameter = "co2",
-                    Value = payload.Co2Ppm,
-                    Unit = "ppm",
-                    MeasuredAt = measuredAt,
-                    ReceivedAt = now,
-                    Quality = quality,
-                    SourceDeviceId = deviceId
-                }, cancellationToken);
-                changedParameters.Add("co2");
-            }
+            await TrackCurrentParameterAsync("temperature", payload.TemperatureC, "celsius");
+            await TrackCurrentParameterAsync("humidity", payload.RelativeHumidityPct, "percent");
+            await TrackCurrentParameterAsync("co2", payload.Co2Ppm, "ppm");
 
             await _outboxRepository.CreateAsync(new TelemetryOutboxEntity
             {
@@ -259,82 +225,68 @@ public class TelemetryIngestionHandler
                 Status = "Pending"
             }, cancellationToken);
 
-            await _inboxRepository.MarkProcessedAsync("mqtt", envelope.MessageId, deviceId.ToString(),
-                envelope.BootId, envelope.SequenceNumber, cancellationToken);
+            if (changedParameters.Count > 0)
+            {
+                await _internalOutbox.CreateInTransactionAsync(
+                    transaction.GetDbTransaction(),
+                    eventType: "environment.state.changed",
+                    aggregateType: "room",
+                    aggregateId: roomId.Value.ToString(),
+                    buildingId: buildingId.Value,
+                    roomId: roomId.Value.Value,
+                    payload: stateChangedPayload,
+                    headers: null,
+                    correlationId: envelope.MessageId,
+                    causationId: envelope.MessageId,
+                    occurredAt: now,
+                    ct: cancellationToken);
+            }
 
             await transaction.CommitAsync(cancellationToken);
         }
-        catch
-        {
-            await transaction.RollbackAsync(cancellationToken);
-            throw;
-        }
 
-        // 16. Publish environment updated event (after all persistence)
-        _eventBus.Publish(new EnvironmentUpdatedEvent
+        if (changedParameters.Count > 0)
         {
-            RoomId = roomId.Value,
-            Timestamp = DateTimeOffset.UtcNow,
-            EventType = "environment.updated",
-            PayloadJson = JsonSerializer.Serialize(new
+            _eventBus.Publish(new EnvironmentUpdatedEvent
             {
-                changedParameters,
-                measuredAt,
-                quality
-            })
-        });
-
-        // 17. Publish room environment state changed for Need Engine evaluation.
-        // Persist a durable internal event so the Needs/Climate engines observe it even
-        // when the gateway runs in a separate process from the API.
-        try
-        {
-            await _internalOutbox.CreateAsync(
-                eventType: "environment.state.changed",
-                aggregateType: "room",
-                aggregateId: roomId.Value.Value.ToString(),
-                buildingId: buildingId.Value,
-                roomId: roomId.Value.Value,
-                payload: new
+                RoomId = roomId.Value,
+                Timestamp = now,
+                EventType = "environment.updated",
+                PayloadJson = JsonSerializer.Serialize(new
                 {
-                    buildingId = buildingId.ToString(),
-                    roomId = roomId.ToString(),
                     changedParameters,
                     measuredAt,
-                    receivedAt = now,
-                    sourceDeviceId = deviceId.ToString()
-                },
-                headers: null,
-                correlationId: envelope.MessageId,
-                causationId: envelope.MessageId,
-                occurredAt: now,
-                cancellationToken
-            );
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to enqueue environment.state.changed for room {RoomId}", roomId);
-        }
-
-        _eventBus.Publish(new EnvironmentUpdatedEvent
-        {
-            RoomId = roomId.Value,
-            Timestamp = DateTimeOffset.UtcNow,
-            EventType = "environment.state.changed",
-            PayloadJson = JsonSerializer.Serialize(new
+                    quality
+                })
+            });
+            _eventBus.Publish(new EnvironmentUpdatedEvent
             {
-                buildingId = buildingId.ToString(),
-                roomId = roomId.ToString(),
-                changedParameters,
-                measuredAt,
-                receivedAt = now,
-                sourceDeviceId = deviceId.ToString()
-            })
-        });
+                RoomId = roomId.Value,
+                Timestamp = now,
+                EventType = "environment.state.changed",
+                PayloadJson = JsonSerializer.Serialize(stateChangedPayload)
+            });
+        }
 
         _logger.LogInformation(
             "Processed telemetry: msg={MessageId} device={DeviceId} room={RoomId} t={Temp} h={Hum} co2={Co2} params=[{Params}]",
             envelope.MessageId, deviceId, roomId, payload.TemperatureC, payload.RelativeHumidityPct, payload.Co2Ppm,
             string.Join(",", changedParameters));
+
+        async Task TrackCurrentParameterAsync(string parameter, double? value, string unit)
+        {
+            if (value.HasValue && await _stateRepository.TryUpsertLatestParameterAsync(new RoomParameterEntity
+            {
+                RoomId = roomId.Value,
+                Parameter = parameter,
+                Value = value,
+                Unit = unit,
+                MeasuredAt = measuredAt,
+                ReceivedAt = now,
+                Quality = quality,
+                SourceDeviceId = deviceId
+            }, cancellationToken))
+                changedParameters.Add(parameter);
+        }
     }
 }

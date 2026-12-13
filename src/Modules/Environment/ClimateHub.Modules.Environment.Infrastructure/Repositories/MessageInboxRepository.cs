@@ -1,4 +1,3 @@
-using ClimateHub.Modules.Environment.Infrastructure.Models;
 using Microsoft.EntityFrameworkCore;
 
 namespace ClimateHub.Modules.Environment.Infrastructure.Repositories;
@@ -25,27 +24,16 @@ public class MessageInboxRepository(EnvironmentDbContext context) : IMessageInbo
         }
     }
 
-    public async Task MarkProcessedAsync(string source, string messageId, string deviceId, string? bootId, long? sequenceNumber, CancellationToken cancellationToken = default)
+    public async Task<bool> TryMarkProcessedAsync(string source, string messageId, string deviceId, string? bootId, long? sequenceNumber, CancellationToken cancellationToken = default)
     {
-        context.MessageInbox.Add(new MessageInboxEntity
-        {
-            Source = source,
-            MessageIdStr = messageId,
-            DeviceIdStr = deviceId,
-            BootIdStr = bootId,
-            SequenceNumber = sequenceNumber,
-            ReceivedAt = DateTimeOffset.UtcNow,
-            Status = "Processed",
-            ProcessedAt = DateTimeOffset.UtcNow
-        });
-
-        try
-        {
-            await context.SaveChangesAsync(cancellationToken);
-        }
-        catch (DbUpdateException)
-        {
-        }
+        var now = DateTimeOffset.UtcNow;
+        var inserted = await context.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO environment.message_inbox
+                ("Source", message_id, device_id, boot_id, "SequenceNumber", "ReceivedAt", "Status", "ProcessedAt", "AttemptCount")
+            VALUES ({source}, {messageId}, {deviceId}, {bootId}, {sequenceNumber}, {now}, 'Processed', {now}, 0)
+            ON CONFLICT ("Source", message_id) DO NOTHING
+            """, cancellationToken);
+        return inserted == 1;
     }
 
     public async Task MarkFailedAsync(string source, string messageId, string errorCode, CancellationToken cancellationToken = default)

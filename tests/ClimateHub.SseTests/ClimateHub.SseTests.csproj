@@ -17,5 +17,6 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <ProjectReference Include="../../src/ClimateHub.Api/ClimateHub.Api.csproj" />
   </ItemGroup>
 </Project>

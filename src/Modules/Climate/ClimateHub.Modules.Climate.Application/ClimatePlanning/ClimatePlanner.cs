@@ -3,9 +3,11 @@ using ClimateHub.Modules.Climate.Application.DependencyGraph;
 using ClimateHub.Modules.Climate.Application.Execution;
 using ClimateHub.Modules.Climate.Application.GoalPlanning;
 using ClimateHub.Modules.Climate.Application.Prioritization;
+using ClimateHub.Modules.Climate.Contracts;
 using ClimateHub.Modules.Climate.Domain;
 using ClimateHub.Modules.Climate.Domain.ClimateGoals;
 using ClimateHub.Modules.Climate.Domain.ClimatePlans;
+using ClimateHub.Modules.Climate.Domain.Repositories;
 using ClimateHub.Modules.EngineeringSystems.Contracts;
 using ClimateHub.SharedKernel.Primitives;
 
@@ -19,33 +21,42 @@ public class ClimatePlanner
     private readonly ConflictResolver _conflictResolver;
     private readonly PriorityEngine _priorityEngine;
     private readonly ClimateExecutionCoordinator _executionCoordinator;
-    private readonly IEngineeringSystemsModule _engineeringSystems;
     private readonly ClimateDependencyGraphValidator _graphValidator;
+    private readonly IClimatePlanRepository _planRepo;
+    private readonly IClimateGoalRepository _goalRepo;
 
     public ClimatePlanner(
         GoalPlanner goalPlanner,
         ConflictResolver conflictResolver,
         PriorityEngine priorityEngine,
         ClimateExecutionCoordinator executionCoordinator,
-        IEngineeringSystemsModule engineeringSystems,
-        ClimateDependencyGraphValidator graphValidator)
+        ClimateDependencyGraphValidator graphValidator,
+        IClimatePlanRepository planRepo, IClimateGoalRepository goalRepo)
     {
         _goalPlanner = goalPlanner;
         _conflictResolver = conflictResolver;
         _priorityEngine = priorityEngine;
         _executionCoordinator = executionCoordinator;
-        _engineeringSystems = engineeringSystems;
         _graphValidator = graphValidator;
+        _planRepo = planRepo;
+        _goalRepo = goalRepo;
     }
 
     public async Task<ClimatePlanResult> CreatePlanAsync(
         RoomId roomId, StrategyProfile profile,
-        CancellationToken ct = default)
+        string? needId = null, CancellationToken ct = default)
     {
         var goal = await _goalPlanner.CreateOrUpdateGoalAsync(roomId, profile, ct);
+        return CreatePlan(goal, profile, needId);
+    }
 
+    private ClimatePlanResult CreatePlan(ClimateGoal goal, StrategyProfile profile, string? needId,
+        ClimateNeedExecutionScope? scope = null)
+    {
         var plan = ClimatePlan.Create(goal.Id, goal.BuildingId,
-            goal.RoomId, profile);
+            goal.RoomId, profile,
+            planningReason: needId is null ? null : $"need:{needId}",
+            correlationId: needId);
 
         // Determine what capabilities are needed based on goal satisfaction
         var requestedCapabilities = new List<string>();
@@ -69,7 +80,10 @@ public class ClimatePlanner
                 requestedCapabilities.Add("eng.humidity.decrease");
         }
 
-        // Resolve conflicts
+        // Scope execution before resolving conflicts: unrelated violations cannot win or dispatch.
+        if (needId is not null)
+            requestedCapabilities.RemoveAll(capability => capability != scope?.CapabilityCode);
+
         var resolution = _conflictResolver.Resolve(requestedCapabilities, profile);
 
         foreach (var conflict in resolution.Conflicts)
@@ -91,7 +105,7 @@ public class ClimatePlanner
                 _ => 4
             };
             plan.AddSubPlan(new EngineeringSubPlan(cap, 1.0,
-                prio <= 1 ? "High" : prio <= 3 ? "Medium" : "Low", i));
+                prio <= 1 ? "High" : prio <= 3 ? "Medium" : "Low", executionOrder: i));
         }
 
         // Blocked capabilities get recorded too
@@ -100,34 +114,123 @@ public class ClimatePlanner
             plan.AddSubPlan(new EngineeringSubPlan(blocked, 0, "Blocked", 99));
         }
 
-        plan.Start();
+        plan.SetPlanning();
+        plan.SetPlanned();
+        plan.SetReservingResources();
+        plan.SetReady();
+        if (requestedCapabilities.Count == 0)
+        {
+            plan.Block(ClimateErrors.NoDispatch, "No matching capability requires execution");
+            return new ClimatePlanResult(plan, resolution);
+        }
 
         // Enforce dependency graph validation before returning the plan
         var validationResult = _graphValidator.Validate(plan);
         if (!validationResult.IsValid)
         {
             var errorMessage = string.Join("; ", validationResult.Errors);
-            plan.Fail(ClimateErrors.PlanDependencyCycle, errorMessage);
+            plan.Block(ClimateErrors.PlanDependencyCycle, errorMessage);
             return new ClimatePlanResult(plan, resolution);
         }
 
         return new ClimatePlanResult(plan, resolution);
     }
 
-    public async Task<ClimatePlanResult> ExecutePlanAsync(
-        ClimatePlan plan, RoomId roomId,
-        CancellationToken ct = default)
+    /// <summary>
+    /// Single production orchestration entry point: create the ClimatePlan for a room,
+    /// persist it, and drive it through engineering execution so that Commands are produced.
+    /// The <paramref name="needId"/> is threaded through so the resulting CommandPlan and
+    /// Commands are correlated back to the originating Need.
+    /// </summary>
+    public async Task<ClimatePlanResult> CreatePersistAndExecuteAsync(
+        RoomId roomId, string needId, StrategyProfile profile,
+        CancellationToken ct = default, ClimateNeedExecutionScope? scope = null)
     {
-        var results = await _executionCoordinator.ExecuteSubPlansAsync(
-            plan, roomId, ct);
+        // Reuse an active plan for the room, if one still exists, to guarantee idempotency.
+        var existing = await _planRepo.GetActiveByRoomAsync(roomId, ct);
+        if (existing is not null)
+            return new ClimatePlanResult(existing, null);
 
-        if (results.All(r => r.Success))
-            plan.WaitForEffect();
-        else if (results.Any(r => r.Success))
-            plan.PartiallyComplete();
-        else
-            plan.Fail("CLIMATE_PLAN_EXECUTION_FAILED", "All engineering sub-plans failed");
+        var goal = await _goalPlanner.CreateOrUpdateGoalAsync(roomId, profile, ct);
+        existing = await _planRepo.GetActiveByRoomAsync(roomId, ct);
+        if (existing is not null)
+            return new ClimatePlanResult(existing, null);
 
-        return new ClimatePlanResult(plan, null);
+        var result = CreatePlan(goal, profile, needId, scope);
+        var plan = result.Plan;
+        var subPlan = plan.SubPlans.SingleOrDefault(sp => sp.PriorityCategory != "Blocked");
+        if (plan.Status == ClimatePlanStatus.Ready && (subPlan is null || goal.Status == GoalStatus.Disabled))
+            plan.Block(ClimateErrors.NoDispatch, "No authorized sub-plan is available");
+
+        if (plan.Status == ClimatePlanStatus.Blocked)
+        {
+            await _planRepo.AddAsync(plan, ct);
+            return result;
+        }
+
+        if (goal.ActiveClimatePlanId is not null)
+            throw new InvalidOperationException($"Goal {goal.Id} already has a plan attached");
+
+        goal.Reactivate();
+        goal.BeginPlanning();
+        goal.AttachPlan(plan.Id);
+        goal.MarkExecuting();
+        plan.Start();
+        subPlan!.BeginDispatch();
+        // The tracked goal's version and the executing plan are saved together, before dispatch.
+        await _planRepo.AddAsync(plan, ct);
+
+        var dispatch = await _executionCoordinator.DispatchAsync(plan, subPlan, scope!, ct);
+        if (dispatch?.CommandPlanId is { } commandPlanId)
+        {
+            // Even a failed dispatch may have sent commands. Keep the link for reconciliation.
+            subPlan.AssignCommandPlan(commandPlanId.ToString());
+        }
+        else if (dispatch is null || !dispatch.Success)
+        {
+            subPlan.MarkEngineeringFailed(dispatch?.FailureCode ?? ClimateErrors.NoDispatch);
+            plan.Fail(ClimateErrors.NoDispatch, dispatch?.FailureCode ?? "Current policy does not allow dispatch");
+            goal.Fail();
+        }
+        // Success without a link, cancellation and exceptions leave a durable uncertain plan.
+        await _planRepo.UpdateAsync(plan, ct);
+
+        return result;
+    }
+
+    public async Task<bool> IsPlanSafeToRetryAsync(RoomId roomId, string needId, string planId, CancellationToken ct)
+    {
+        if (!Guid.TryParse(planId, out var id)) return false;
+        var plan = await _planRepo.GetByIdAsync(ClimatePlanId.From(id), ct);
+        return plan is not null && plan.RoomId == roomId && plan.CorrelationId == needId
+            && plan.Status is ClimatePlanStatus.Failed or ClimatePlanStatus.Blocked
+            && plan.FailureCode == ClimateErrors.NoDispatch
+            && plan.SubPlans.All(sp => sp.EngineeringCommandPlanId is null);
+    }
+
+    public async Task<ClimateNeedPlanStatus?> GetNeedPlanStatusAsync(RoomId roomId, string needId,
+        string planId, string capabilityCode, IEngineeringSystemsModule engineering, CancellationToken ct)
+    {
+        if (!Guid.TryParse(planId, out var id)) return null;
+        var plan = await _planRepo.GetByIdAsync(ClimatePlanId.From(id), ct);
+        if (plan is null || plan.RoomId != roomId || plan.CorrelationId != needId) return null;
+
+        var matching = plan.SubPlans.Where(sp => sp.EngineeringCapabilityCode == capabilityCode
+            && sp.PriorityCategory != "Blocked").ToList();
+        if (matching.Count != 1 || !Guid.TryParse(matching[0].EngineeringCommandPlanId, out var engineeringPlanId))
+            return new(ClimateNeedPlanOutcome.Pending);
+
+        var subPlan = matching[0];
+        var status = await engineering.GetCommandPlanStatusAsync(CommandPlanIdDto.From(engineeringPlanId), ct);
+        if (status is null || status.CommandPlanId.Value != engineeringPlanId)
+            return new(ClimateNeedPlanOutcome.Pending);
+
+        if (status.Status == "Failed" && status.IsFailureConfirmed)
+            return new(ClimateNeedPlanOutcome.Failed, FailureCode: status.FailureCode);
+
+        if (status.Status == "Succeeded")
+            return new(ClimateNeedPlanOutcome.Succeeded, subPlan.StartedAt ?? plan.StartedAt ?? status.CreatedAt);
+
+        return new(ClimateNeedPlanOutcome.Pending);
     }
 }

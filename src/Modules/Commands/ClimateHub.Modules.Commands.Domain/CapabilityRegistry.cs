@@ -1,4 +1,3 @@
-using System.Data;
 using System.Text.Json;
 
 namespace ClimateHub.Modules.Commands.Domain;
@@ -13,6 +12,7 @@ public class CapabilityCommandDefinition
     public TimeSpan DefaultTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public TimeSpan MaximumTimeout { get; init; } = TimeSpan.FromMinutes(5);
     public int ContractVersion { get; init; } = 1;
+    internal string? RequiredPercentageParameter { get; init; }
 
     public bool ValidateParameters(string operation, string parametersJson, out string? error)
     {
@@ -21,10 +21,14 @@ public class CapabilityCommandDefinition
         { error = $"Operation '{operation}' not supported for {CapabilityCode}"; return false; }
         try
         {
-            var doc = JsonDocument.Parse(parametersJson);
+            using var doc = JsonDocument.Parse(parametersJson);
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
             { error = "Parameters must be a JSON object"; return false; }
+            if (RequiredPercentageParameter is { } parameter &&
+                (!root.TryGetProperty(parameter, out var value) || value.ValueKind != JsonValueKind.Number ||
+                 !value.TryGetDouble(out var percentage) || percentage is not (>= 0 and <= 100)))
+            { error = $"'{parameter}' must be a number between 0 and 100"; return false; }
             return true;
         }
         catch (JsonException) { error = "Invalid JSON parameters"; return false; }
@@ -59,6 +63,20 @@ public static class CapabilityRegistry
             SupportsProgress = true,
             SupportsCancellation = true,
             DefaultTimeout = TimeSpan.FromSeconds(30),
+        },
+        ["control.heat-recovery-bypass"] = new CapabilityCommandDefinition
+        {
+            CapabilityCode = "control.heat-recovery-bypass",
+            SupportedOperations = ["set"],
+            ParameterSchemaJson = """{"type":"object","properties":{"positionPct":{"type":"number","minimum":0,"maximum":100}},"required":["positionPct"]}""",
+            RequiredPercentageParameter = "positionPct",
+        },
+        ["control.heater-output"] = new CapabilityCommandDefinition
+        {
+            CapabilityCode = "control.heater-output",
+            SupportedOperations = ["set"],
+            ParameterSchemaJson = """{"type":"object","properties":{"outputPct":{"type":"number","minimum":0,"maximum":100}},"required":["outputPct"]}""",
+            RequiredPercentageParameter = "outputPct",
         },
     };
 

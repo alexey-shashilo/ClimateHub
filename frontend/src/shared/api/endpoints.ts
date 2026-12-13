@@ -2,8 +2,11 @@ import { getApiClient } from './client';
 import type { BuildingSummary, RoomSummary, RoomEnvironmentResponse, EnvironmentHistoryResponse, DeviceSummary, NeedDto, NeedEvaluationDto, PolicyDto } from '@shared/types/domain';
 
 export const buildingApi = {
-  list: (signal?: AbortSignal) =>
-    getApiClient().get<BuildingSummary[]>('/api/v1/buildings', signal),
+  list: async (signal?: AbortSignal) => {
+    const result = await getApiClient().get<BuildingSummary[]>('/api/v1/buildings', signal);
+    if (!Array.isArray(result)) throw new Error('Invalid buildings response');
+    return result;
+  },
   getById: (id: string, signal?: AbortSignal) =>
     getApiClient().get<BuildingSummary>(`/api/v1/buildings/${id}`, signal),
   getFloors: (buildingId: string, signal?: AbortSignal) =>

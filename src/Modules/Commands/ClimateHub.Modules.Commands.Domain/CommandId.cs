@@ -36,11 +36,16 @@ public static class CommandTransitions
         (CommandStatus.Validated, CommandStatus.Rejected),
         (CommandStatus.Queued, CommandStatus.Published),
         (CommandStatus.Queued, CommandStatus.Cancelled),
+        (CommandStatus.Queued, CommandStatus.TimedOut),
         (CommandStatus.Published, CommandStatus.Acknowledged),
+        (CommandStatus.Published, CommandStatus.Executing),
+        (CommandStatus.Published, CommandStatus.Succeeded),
+        (CommandStatus.Published, CommandStatus.Failed),
         (CommandStatus.Published, CommandStatus.TimedOut),
         (CommandStatus.Published, CommandStatus.Expired),
         (CommandStatus.Acknowledged, CommandStatus.Executing),
         (CommandStatus.Acknowledged, CommandStatus.Failed),
+        (CommandStatus.Acknowledged, CommandStatus.Succeeded),
         (CommandStatus.Acknowledged, CommandStatus.TimedOut),
         (CommandStatus.Executing, CommandStatus.Succeeded),
         (CommandStatus.Executing, CommandStatus.Failed),
@@ -53,6 +58,7 @@ public static class CommandTransitions
         (CommandStatus.CancellationRequested, CommandStatus.Cancelled),
         (CommandStatus.CancellationRequested, CommandStatus.Failed),
         (CommandStatus.CancellationRequested, CommandStatus.Succeeded),
+        (CommandStatus.CancellationRequested, CommandStatus.TimedOut),
     };
 
     public static bool IsValid(CommandStatus from, CommandStatus to) => Valid.Contains((from, to));

@@ -1,4 +1,5 @@
 using System.Text;
+using System.Diagnostics;
 using ClimateHub.Modules.Commands.Domain.Repositories;
 using MQTTnet;
 using Microsoft.Extensions.DependencyInjection;
@@ -14,6 +15,11 @@ public class CommandOutboxWorker : BackgroundService
     private readonly ILogger<CommandOutboxWorker> _logger;
     private readonly Microsoft.Extensions.Options.IOptions<MqttOptions> _mqttOptions;
     private IMqttClient? _mqttClient;
+    private long _lastSuccessfulScan;
+
+    public bool IsReady => ExecuteTask is { IsCompleted: false } && _mqttClient?.IsConnected == true
+        && Volatile.Read(ref _lastSuccessfulScan) is var last && last != 0
+        && Stopwatch.GetElapsedTime(last) < TimeSpan.FromSeconds(30);
 
     public CommandOutboxWorker(IServiceScopeFactory scopeFactory, ILogger<CommandOutboxWorker> logger,
         Microsoft.Extensions.Options.IOptions<MqttOptions> mqttOptions)
@@ -29,10 +35,17 @@ public class CommandOutboxWorker : BackgroundService
 
         var factory = new MqttClientFactory();
         _mqttClient = factory.CreateMqttClient();
-        var opts = new MqttClientOptionsBuilder()
+        var builder = new MqttClientOptionsBuilder()
             .WithTcpServer(_mqttOptions.Value.Host, _mqttOptions.Value.Port)
-            .WithClientId(_mqttOptions.Value.ClientId ?? "climate-hub-command-outbox")
-            .WithCleanSession().Build();
+            .WithClientId($"{_mqttOptions.Value.ClientId ?? "climate-hub"}-command-outbox")
+            .WithProtocolVersion(MQTTnet.Formatter.MqttProtocolVersion.V500)
+            .WithKeepAlivePeriod(TimeSpan.FromSeconds(10))
+            .WithCleanSession();
+        if (!string.IsNullOrEmpty(_mqttOptions.Value.Username))
+            builder.WithCredentials(_mqttOptions.Value.Username, _mqttOptions.Value.Password);
+        if (_mqttOptions.Value.UseTls)
+            builder.WithTlsOptions(tls => tls.UseTls());
+        var opts = builder.Build();
 
         await ConnectWithRetryAsync(opts, stoppingToken);
 
@@ -63,21 +76,28 @@ public class CommandOutboxWorker : BackgroundService
                             .WithQualityOfServiceLevel(MQTTnet.Protocol.MqttQualityOfServiceLevel.AtLeastOnce)
                             .Build();
 
-                        var result = await _mqttClient.PublishAsync(msg, stoppingToken);
+                        using var publishTimeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                        publishTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+                        var result = await _mqttClient.PublishAsync(msg, publishTimeout.Token);
                         if (result.IsSuccess)
                             await outboxRepo.MarkPublishedAsync(item.Id, stoppingToken);
                         else
                             await outboxRepo.MarkRetryableAsync(item.Id, "PUBLISH_FAILED", TimeSpan.FromSeconds(5), stoppingToken);
                     }
-                    catch (Exception ex)
+                    catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
                     {
                         _logger.LogWarning(ex, "Command outbox publish failed for item {Id}", item.Id);
-                        await outboxRepo.MarkRetryableAsync(item.Id, ex.Message, TimeSpan.FromSeconds(5), stoppingToken);
+                        await outboxRepo.MarkRetryableAsync(item.Id, "PUBLISH_EXCEPTION", TimeSpan.FromSeconds(5), stoppingToken);
                     }
                 }
+                Volatile.Write(ref _lastSuccessfulScan, Stopwatch.GetTimestamp());
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            catch (Exception ex) { _logger.LogError(ex, "CommandOutboxWorker error"); }
+            catch (Exception ex)
+            {
+                Volatile.Write(ref _lastSuccessfulScan, 0);
+                _logger.LogError(ex, "CommandOutboxWorker error");
+            }
 
             await Task.Delay(2000, stoppingToken);
         }

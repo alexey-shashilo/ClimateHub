@@ -87,6 +87,8 @@ public class CommandPlan : Entity<Guid>, IAggregateRoot
     public DateTimeOffset? CancelledAt { get; private set; }
     public DateTimeOffset? ExpiresAt { get; private set; }
     public string? FailureCode { get; private set; }
+    public DateTimeOffset? ResourcesReleasedAt { get; private set; }
+    public bool IsTerminal => IsTerminalStatus(Status);
 
     private readonly List<CommandPlanStep> _steps = new();
     public IReadOnlyCollection<CommandPlanStep> Steps => _steps.AsReadOnly();
@@ -184,7 +186,74 @@ public class CommandPlan : Entity<Guid>, IAggregateRoot
         Version++;
     }
 
-    private bool IsTerminal(CommandPlanStatus s) => s switch
+    public bool MarkResourcesReleased()
+    {
+        if (ResourcesReleasedAt is not null || _resourceAllocations.Count == 0)
+            return false;
+
+        ResourcesReleasedAt = DateTimeOffset.UtcNow;
+        Version++;
+        return true;
+    }
+
+    public void StartStep(CommandPlanStep step, Guid commandId)
+    {
+        if (Status != CommandPlanStatus.Allocated || !_steps.Contains(step))
+            throw new InvalidOperationException("Only a step in the allocated plan can be dispatched.");
+
+        step.SetReady();
+        step.Start(commandId);
+        Version++;
+    }
+
+    public bool ApplyCommandTerminal(Guid commandId, string status)
+    {
+        var step = _steps.SingleOrDefault(x => x.CommandId == commandId);
+        if (step?.Status != CommandPlanStepStatus.Executing) return false;
+
+        switch (status)
+        {
+            case "Succeeded":
+                step.Succeed();
+                break;
+            case "Cancelled":
+                step.Cancel();
+                break;
+            case "Failed" or "Rejected":
+                step.Fail(EngineeringErrors.DeviceReportedCommandFailure);
+                break;
+            case "TimedOut" or "Expired" or "Superseded":
+                step.Fail(EngineeringErrors.CommandPlanExecutionFailed);
+                break;
+            default:
+                return false;
+        }
+
+        // Serialize concurrent results for different steps, not just updates to the same step.
+        Version++;
+        FinishExecutionIfReady();
+        return true;
+    }
+
+    public void FinishExecutionIfReady()
+    {
+        if (Status is not (CommandPlanStatus.Executing or CommandPlanStatus.WaitingForCommands)) return;
+        if (!_steps.All(x => x.IsTerminal)) return;
+
+        if (_steps.Any(x => x.Required && x.Status == CommandPlanStepStatus.Cancelled))
+            Cancel();
+        else if (_steps.Any(x => x.Required && x.Status == CommandPlanStepStatus.Failed))
+            Fail(EngineeringErrors.CommandPlanExecutionFailed);
+        else if (_steps.All(x => x.Status == CommandPlanStepStatus.Succeeded)) SetSucceeded();
+        else SetPartiallySucceeded();
+    }
+
+    public bool HasConfirmedDeviceFailure() => Status == CommandPlanStatus.Failed
+        && _steps.Any(x => x.Required && x.FailureCode == EngineeringErrors.DeviceReportedCommandFailure)
+        && _steps.Where(x => x.CommandId.HasValue).All(x =>
+            x.Status == CommandPlanStepStatus.Succeeded || x.FailureCode == EngineeringErrors.DeviceReportedCommandFailure);
+
+    private static bool IsTerminalStatus(CommandPlanStatus s) => s switch
     {
         CommandPlanStatus.Completed => true,
         CommandPlanStatus.Succeeded => true,
@@ -198,7 +267,7 @@ public class CommandPlan : Entity<Guid>, IAggregateRoot
 
     private void Transition(CommandPlanStatus to)
     {
-        if (IsTerminal(Status))
+        if (IsTerminal)
             throw new InvalidOperationException($"CommandPlan is already in terminal state {Status}");
         if (!IsValid(Status, to))
             throw new InvalidOperationException($"Invalid CommandPlan transition: {Status} → {to}");
@@ -210,6 +279,7 @@ public class CommandPlan : Entity<Guid>, IAggregateRoot
     {
         (CommandPlanStatus.Requested, CommandPlanStatus.Reserved) => true,
         (CommandPlanStatus.Requested, CommandPlanStatus.Planning) => true,
+        (CommandPlanStatus.Requested, CommandPlanStatus.Failed) => true,
         (CommandPlanStatus.Requested, CommandPlanStatus.Cancelled) => true,
         (CommandPlanStatus.Reserved, CommandPlanStatus.Allocated) => true,
         (CommandPlanStatus.Reserved, CommandPlanStatus.Cancelled) => true,
@@ -229,6 +299,7 @@ public class CommandPlan : Entity<Guid>, IAggregateRoot
         (CommandPlanStatus.Executing, CommandPlanStatus.Failed) => true,
         (CommandPlanStatus.Executing, CommandPlanStatus.Cancelled) => true,
         (CommandPlanStatus.WaitingForCommands, CommandPlanStatus.Succeeded) => true,
+        (CommandPlanStatus.WaitingForCommands, CommandPlanStatus.PartiallySucceeded) => true,
         (CommandPlanStatus.WaitingForCommands, CommandPlanStatus.Failed) => true,
         (CommandPlanStatus.WaitingForCommands, CommandPlanStatus.Cancelled) => true,
         _ => false
@@ -244,6 +315,7 @@ public class CommandPlanStep
     public double RequestedValue { get; private set; }
     public string? ValueUnit { get; private set; }
     public Guid? DeviceId { get; set; }
+    public Guid? CommandId { get; private set; }
     public string? DeviceRole { get; private set; }
     public int Sequence { get; private set; }
     public ExecutionMode ExecutionMode { get; private set; }
@@ -253,6 +325,8 @@ public class CommandPlanStep
     public DateTimeOffset? CompletedAt { get; private set; }
     public string? FailureCode { get; private set; }
     public uint Version { get; private set; }
+    public bool IsTerminal => Status is CommandPlanStepStatus.Succeeded or CommandPlanStepStatus.Failed
+        or CommandPlanStepStatus.Cancelled or CommandPlanStepStatus.Skipped;
 
     private CommandPlanStep()
     {
@@ -274,7 +348,16 @@ public class CommandPlanStep
     }
 
     public void SetReady() { Status = CommandPlanStepStatus.Ready; Version++; }
-    public void Start() { Status = CommandPlanStepStatus.Executing; StartedAt = DateTimeOffset.UtcNow; Version++; }
+    public void Start(Guid commandId)
+    {
+        if (Status != CommandPlanStepStatus.Ready || CommandId is not null || commandId == Guid.Empty)
+            throw new InvalidOperationException("Only a ready step can start with a new command ID.");
+
+        CommandId = commandId;
+        Status = CommandPlanStepStatus.Executing;
+        StartedAt = DateTimeOffset.UtcNow;
+        Version++;
+    }
     public void Succeed() { Status = CommandPlanStepStatus.Succeeded; CompletedAt = DateTimeOffset.UtcNow; Version++; }
     public void Fail(string? failureCode) { Status = CommandPlanStepStatus.Failed; FailureCode = failureCode; CompletedAt = DateTimeOffset.UtcNow; Version++; }
     public void Cancel() { Status = CommandPlanStepStatus.Cancelled; CompletedAt = DateTimeOffset.UtcNow; Version++; }

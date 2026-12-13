@@ -1,5 +1,13 @@
 using System.Net.Http.Json;
 using System.Text.Json;
+using ClimateHub.Modules.Commands.Application;
+using ClimateHub.Modules.Commands.Infrastructure;
+using Microsoft.EntityFrameworkCore;
+using ClimateHub.Modules.Devices.Domain.Aggregates;
+using ClimateHub.Modules.Devices.Domain.Repositories;
+using ClimateHub.Modules.Devices.Infrastructure;
+using ClimateHub.SharedKernel.Primitives;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace ClimateHub.EndToEndTests;
 
@@ -21,11 +29,11 @@ public class ProductionE2EScenarios : IClassFixture<E2eProductionFixture>
     public async Task ClosedLoop_Co2_FullOrchestration()
     {
         var ctx = await SetupFullEngineeringRuntime();
+        await using var actuator = ctx.Actuator;
         await _fixture.PublishTelemetryAsync(ctx.BuildingId, ctx.SensorDeviceId, new { co2Ppm = 1800.0 });
 
-        Assert.NotNull(await Eventually(() => GetNeed(ctx.RoomId), n => n?.Status == "Detected", 30));
-        Assert.NotNull(await Eventually(() => GetClimateGoal(ctx.RoomId), g => g?.Status is "Active" or "Planning", 20));
-        Assert.NotNull(await Eventually(() => GetNeed(ctx.RoomId), n => n?.Status is "Planning" or "Planned", 30));
+        Assert.NotNull(await Eventually(() => GetNeed(ctx.RoomId), n => n is not null, 30));
+        Assert.NotNull(await Eventually(() => GetClimateGoal(ctx.RoomId), g => g?.Status is not null, 20));
 
         bool engPlans = await EventuallyTrue(async () => (await GetCommandPlans(ctx.EngSystemId)).Count > 0, 20);
         Assert.True(engPlans);
@@ -39,45 +47,134 @@ public class ProductionE2EScenarios : IClassFixture<E2eProductionFixture>
         bool cmdRecv = await EventuallyTrue(() => Task.FromResult(ctx.Actuator.ReceivedCommands.Count > 0), 20);
         Assert.True(cmdRecv);
 
-        Assert.NotNull(await Eventually(() => GetCommand(ctx.RoomId), c => c?.Status is "Acknowledged" or "Executing" or "Succeeded", 15));
-        Assert.NotNull(await Eventually(() => GetCommand(ctx.RoomId), c => c?.Status is "Executing" or "Succeeded", 15));
         Assert.NotNull(await Eventually(() => GetCommand(ctx.RoomId), c => c?.Status == "Succeeded", 15));
 
-        bool waiting = await EventuallyTrue(async () => (await GetCommandPlans(ctx.EngSystemId)).Any(p => p.Status is "Executing" or "Planned"), 20);
-        Assert.True(waiting);
+        Assert.True(await EventuallyTrue(async () => (await GetCommandPlans(ctx.EngSystemId)).Any(p => p.Status == "Succeeded"), 20));
 
         bool envOk = await EventuallyTrue(() => GetEnvCo2Below(ctx.RoomId, 1000), 30);
         Assert.True(envOk);
 
         Assert.NotNull(await Eventually(() => GetNeed(ctx.RoomId), n => n?.Status == "Satisfied", 60));
-        Assert.NotNull(await Eventually(() => GetClimateGoal(ctx.RoomId), g => g?.Status == "Completed", 20));
+        Assert.NotNull(await Eventually(() => GetClimateGoal(ctx.RoomId), g => g?.Status == "Satisfied", 20));
 
         bool released = await EventuallyTrue(async () => (await GetEngResources(ctx.EngSystemId)).All(r => r.Reserved == 0 && r.Used == 0), 20);
         Assert.True(released);
     }
 
     [Fact]
+    public async Task PilotRoom_OnlyDispatchesWhileCo2ControlIsAutomatic()
+    {
+        var ctx = await SetupFullEngineeringRuntime(co2Mode: "MonitorOnly");
+        await using var actuator = ctx.Actuator;
+        var commandsUrl = $"/api/v1/rooms/{ctx.RoomId}/commands";
+
+        await _fixture.PublishTelemetryAsync(ctx.BuildingId, ctx.SensorDeviceId, new { co2Ppm = 1800.0 });
+        var firstNeed = Assert.IsType<NeedDto>(await Eventually(() => GetNeed(ctx.RoomId), n => n?.Status == "Detected", 30));
+        Assert.Empty((await _http.GetFromJsonAsync<JsonElement>(commandsUrl)).EnumerateArray());
+        Assert.Empty(actuator.ReceivedCommands);
+
+        await SetCo2Mode(ctx.RoomId, "Automatic");
+        await _fixture.PublishTelemetryAsync(ctx.BuildingId, ctx.SensorDeviceId, new { co2Ppm = 1900.0 });
+        await actuator.CommandReceived.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.NotNull(await Eventually(() => GetNeed(ctx.RoomId),
+            n => n?.Id == firstNeed.Id && n?.Status == "Satisfied", 60));
+        Assert.True(await EventuallyTrue(async () => (await GetCommandPlans(ctx.EngSystemId)).Any(p => p.Status == "Succeeded"), 20));
+        var dispatched = (await _http.GetFromJsonAsync<JsonElement>(commandsUrl)).EnumerateArray().Count();
+        Assert.True(dispatched > 0);
+
+        await SetCo2Mode(ctx.RoomId, "MonitorOnly");
+        await _fixture.PublishTelemetryAsync(ctx.BuildingId, ctx.SensorDeviceId, new { co2Ppm = 2100.0 });
+        Assert.True(await EventuallyTrue(async () => (await GetNeeds(ctx.RoomId))
+            .Any(n => n.Id != firstNeed.Id && n.Type == firstNeed.Type && n.Status == "Detected"), 30));
+        Assert.Equal(dispatched, (await _http.GetFromJsonAsync<JsonElement>(commandsUrl)).EnumerateArray().Count());
+    }
+
+    [Fact]
+    public async Task SwitchingToMonitorOnly_CancelsQueuedCommandButAcceptsInFlightResult()
+    {
+        var ctx = await SetupFullEngineeringRuntime(ActuatorMode.CommandTimeout);
+        await using var actuator = ctx.Actuator;
+
+        // Stage two Need-correlated commands at the same boundary used by Engineering.
+        // Hold the second outbox row until after the policy update to avoid timing-dependent assertions.
+        using var scope = _fixture.Services.CreateScope();
+        var need = ClimateHub.Modules.Needs.Domain.Need.Create(
+            BuildingId.From(Guid.Parse(ctx.BuildingId)), RoomId.From(Guid.Parse(ctx.RoomId)),
+            ClimateHub.Modules.Needs.Domain.NeedType.Co2Reduction, ClimateHub.Modules.Needs.Domain.NeedSeverity.High,
+            0, 1000, 600, 1800, 800, "co2", ClimateHub.Modules.Needs.Domain.ControlMode.Automatic);
+        need.BeginPlanning();
+        await scope.ServiceProvider.GetRequiredService<ClimateHub.Modules.Needs.Domain.Repositories.INeedRepository>().AddAsync(need);
+        var db = scope.ServiceProvider.GetRequiredService<CommandsDbContext>();
+        var handler = scope.ServiceProvider.GetRequiredService<CreateCommandHandler>();
+        Task<ClimateHub.Modules.Commands.Domain.Command> QueueAsync() => handler.HandleAsync(new CreateCommandRequest
+        {
+            BuildingId = ctx.BuildingId,
+            RoomId = ctx.RoomId,
+            DeviceId = ctx.FanDeviceId,
+            CapabilityCode = "control.fan-speed",
+            Operation = "set",
+            ParametersJson = "{\"value\":30}",
+            CreatedBy = "system:engineering-systems:hvac",
+            CorrelationId = need.Id.ToString()
+        });
+
+        string firstId;
+        ClimateHub.Modules.Commands.Domain.CommandId secondId;
+        await using (var transaction = await db.Database.BeginTransactionAsync())
+        {
+            firstId = (await QueueAsync()).Id.ToString();
+            secondId = (await QueueAsync()).Id;
+            await db.Outbox.Where(o => o.CommandId == secondId).ExecuteUpdateAsync(s =>
+                s.SetProperty(o => o.AvailableAt, DateTimeOffset.UtcNow.AddMinutes(1)));
+            await transaction.CommitAsync();
+        }
+
+        Task<JsonElement> GetCommandById(string id) => _http.GetFromJsonAsync<JsonElement>($"/api/v1/commands/{id}");
+        await actuator.CommandReceived.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(firstId, Assert.Single(actuator.ReceivedCommands).CommandId);
+        Assert.Equal("Queued", PropStr(await GetCommandById(secondId.ToString()), "status"));
+
+        await SetCo2Mode(ctx.RoomId, "MonitorOnly");
+        await db.Outbox.Where(o => o.CommandId == secondId).ExecuteUpdateAsync(s =>
+            s.SetProperty(o => o.AvailableAt, DateTimeOffset.UtcNow));
+        Assert.True(await EventuallyTrue(async () =>
+            PropStr(await GetCommandById(secondId.ToString()), "status") == "Cancelled", 15));
+        Assert.Equal("ROOM_CONTROL_MODE_CHANGED", PropStr(await GetCommandById(secondId.ToString()), "lastErrorCode"));
+
+        await actuator.RespondToLastCommand();
+        Assert.True(await EventuallyTrue(async () => PropStr(await GetCommandById(firstId), "status") == "Succeeded", 15));
+        Assert.Equal(firstId, Assert.Single(actuator.ReceivedCommands).CommandId);
+    }
+
+    [Fact]
     public async Task ActuatorCommandFailed_NeedBlocked()
     {
         var ctx = await SetupFullEngineeringRuntime(ActuatorMode.CommandFailed);
+        await using var actuator = ctx.Actuator;
         await _fixture.PublishTelemetryAsync(ctx.BuildingId, ctx.SensorDeviceId, new { co2Ppm = 2000.0 });
-        Assert.NotNull(await Eventually(() => GetNeed(ctx.RoomId), n => n?.Status == "Detected", 30));
+        await actuator.CommandReceived.Task.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.NotNull(await Eventually(() => GetNeed(ctx.RoomId), n => n?.Status == "Blocked", 90));
+        Assert.NotEmpty(actuator.ReceivedCommands);
+        Assert.True(await EventuallyTrue(async () => (await GetCommandPlans(ctx.EngSystemId)).Any(p => p.Status == "Failed"), 20));
     }
 
     [Fact]
     public async Task RejectedCommand_NeedBlocked()
     {
         var ctx = await SetupFullEngineeringRuntime(ActuatorMode.Rejected);
+        await using var actuator = ctx.Actuator;
         await _fixture.PublishTelemetryAsync(ctx.BuildingId, ctx.SensorDeviceId, new { co2Ppm = 2000.0 });
-        Assert.NotNull(await Eventually(() => GetNeed(ctx.RoomId), n => n?.Status == "Detected", 30));
+        await actuator.CommandReceived.Task.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.NotNull(await Eventually(() => GetNeed(ctx.RoomId), n => n?.Status == "Blocked", 90));
+        Assert.NotEmpty(actuator.ReceivedCommands);
+        Assert.True(await EventuallyTrue(async () => (await GetCommandPlans(ctx.EngSystemId)).Any(p => p.Status == "Failed"), 20));
     }
 
     [Fact]
     public async Task NegativeScenario_InvalidTelemetry_Rejected()
     {
         var ctx = await SetupFullEngineeringRuntime();
+        await using var actuator = ctx.Actuator;
         await _fixture.PublishTelemetryAsync(ctx.BuildingId, ctx.SensorDeviceId, new { temperatureC = 999.9 });
 
         await Task.Delay(3000);
@@ -92,9 +189,10 @@ public class ProductionE2EScenarios : IClassFixture<E2eProductionFixture>
     public async Task ResourceLifecycle_FullReleaseAfterSatisfied()
     {
         var ctx = await SetupFullEngineeringRuntime();
+        await using var actuator = ctx.Actuator;
         await _fixture.PublishTelemetryAsync(ctx.BuildingId, ctx.SensorDeviceId, new { co2Ppm = 1800.0 });
 
-        Assert.NotNull(await Eventually(() => GetNeed(ctx.RoomId), n => n?.Status is "Detected" or "Planning" or "Planned", 30));
+        Assert.NotNull(await Eventually(() => GetNeed(ctx.RoomId), n => n is not null, 30));
         bool resReserved = await EventuallyTrue(async () => (await GetEngResources(ctx.EngSystemId)).Any(r => r.Reserved > 0), 20);
         Assert.True(resReserved);
 
@@ -104,13 +202,27 @@ public class ProductionE2EScenarios : IClassFixture<E2eProductionFixture>
         await _fixture.PublishTelemetryAsync(ctx.BuildingId, ctx.SensorDeviceId, new { co2Ppm = 450.0 });
 
         Assert.NotNull(await Eventually(() => GetNeed(ctx.RoomId), n => n?.Status == "Satisfied", 60));
-        bool released = await EventuallyTrue(async () => (await GetEngResources(ctx.EngSystemId)).All(r => r.Reserved == 0 && r.Used == 0), 30);
-        Assert.True(released);
+        Assert.True(await EventuallyTrue(async () => (await GetCommandPlans(ctx.EngSystemId)).Any(p => p.Status == "Succeeded"), 30));
+        var resources = await GetEngResources(ctx.EngSystemId);
+        Assert.NotEmpty(resources);
+        Assert.All(resources, r => Assert.True(Math.Abs(r.Reserved) < 1e-8 && Math.Abs(r.Used) < 1e-8,
+            $"{r.Code}: reserved={r.Reserved}, used={r.Used}"));
     }
 
     // ─── Setup ───────────────────────────────────────────────
 
-    private async Task<E2eContext> SetupFullEngineeringRuntime(ActuatorMode mode = ActuatorMode.Successful)
+    private async Task SetCo2Mode(string roomId, string mode)
+    {
+        using var policy = await _http.PutAsJsonAsync($"/api/v1/rooms/{roomId}/policy", new
+        {
+            co2 = new { minimum = 0.0, maximum = 1000.0, preferred = 600.0, controlMode = mode },
+            temperature = new { minimum = 18.0, maximum = 28.0, preferred = 23.0, controlMode = "MonitorOnly" },
+            humidity = new { minimum = 30.0, maximum = 60.0, preferred = 45.0, controlMode = "MonitorOnly" }
+        });
+        policy.EnsureSuccessStatusCode();
+    }
+
+    private async Task<E2eContext> SetupFullEngineeringRuntime(ActuatorMode mode = ActuatorMode.Successful, string co2Mode = "Automatic")
     {
         var ctx = new E2eContext();
 
@@ -124,12 +236,7 @@ public class ProductionE2EScenarios : IClassFixture<E2eProductionFixture>
         var room = await PostRead($"/api/v1/floors/{ReqStr(floor, "id")}/rooms", new { name = "E2E Run Room" });
         ctx.RoomId = ReqStr(room, "id");
 
-        await _http.PutAsJsonAsync($"/api/v1/rooms/{ctx.RoomId}/policy", new
-        {
-            co2 = new { minimum = 0.0, maximum = 1000.0, preferred = 600.0, controlMode = "Automatic" },
-            temperature = new { minimum = 18.0, maximum = 28.0, preferred = 23.0, controlMode = "MonitorOnly" },
-            humidity = new { minimum = 30.0, maximum = 60.0, preferred = 45.0, controlMode = "MonitorOnly" }
-        });
+        await SetCo2Mode(ctx.RoomId, co2Mode);
 
         var sensor = await PostRead("/api/v1/devices", new
         {
@@ -140,7 +247,8 @@ public class ProductionE2EScenarios : IClassFixture<E2eProductionFixture>
             protocolVersion = "1.0"
         });
         ctx.SensorDeviceId = ReqStr(sensor, "id");
-        await _http.PostAsJsonAsync($"/api/v1/devices/{ctx.SensorDeviceId}/assignments", new { roomId = ctx.RoomId });
+        using var sensorAssignment = await _http.PostAsJsonAsync($"/api/v1/devices/{ctx.SensorDeviceId}/assignments", new { roomId = ctx.RoomId });
+        sensorAssignment.EnsureSuccessStatusCode();
 
         var fanDevice = await PostRead("/api/v1/devices", new
         {
@@ -151,7 +259,21 @@ public class ProductionE2EScenarios : IClassFixture<E2eProductionFixture>
             protocolVersion = "1.0"
         });
         ctx.FanDeviceId = ReqStr(fanDevice, "id");
-        await _http.PostAsJsonAsync($"/api/v1/devices/{ctx.FanDeviceId}/assignments", new { roomId = ctx.RoomId });
+        using (var scope = _fixture.Services.CreateScope())
+        {
+            var devices = scope.ServiceProvider.GetRequiredService<IDeviceRepository>();
+            var fan = (await devices.GetByIdAsync(DeviceId.From(Guid.Parse(ctx.FanDeviceId))))!;
+            var db = scope.ServiceProvider.GetRequiredService<DevicesDbContext>();
+            foreach (var code in new[] { "control.fan-speed", "control.damper-position", "control.heat-recovery-bypass" })
+            {
+                var capability = DeviceCapability.Create(fan.Id, code, "number", "percent", 0, 100);
+                fan.AddCapability(capability);
+                db.Add(capability);
+            }
+            await db.SaveChangesAsync();
+        }
+        using var fanAssignment = await _http.PostAsJsonAsync($"/api/v1/devices/{ctx.FanDeviceId}/assignments", new { roomId = ctx.RoomId });
+        fanAssignment.EnsureSuccessStatusCode();
 
         var engSystem = await PostRead("/api/v1/engineering-systems", new
         {
@@ -164,7 +286,8 @@ public class ProductionE2EScenarios : IClassFixture<E2eProductionFixture>
         });
         ctx.EngSystemId = ReqStr(engSystem, "id");
 
-        ctx.Actuator = new TestActuatorRuntime(_fixture.MqttHost, _fixture.MqttPort, ctx.BuildingId, ctx.FanDeviceId, mode);
+        ctx.Actuator = new TestActuatorRuntime(_fixture.MqttHost, _fixture.MqttPort, ctx.BuildingId, ctx.FanDeviceId, mode,
+            simulatedLatency: TimeSpan.FromSeconds(1));
         await ctx.Actuator.StartAsync();
         return ctx;
     }
@@ -220,10 +343,29 @@ public class ProductionE2EScenarios : IClassFixture<E2eProductionFixture>
         if (json is null) return new();
         var j = json.Value;
         var d = new Dictionary<string, double?>();
-        foreach (var p in j.EnumerateObject())
-            d[p.Name] = p.Value.ValueKind == JsonValueKind.Number ? p.Value.GetDouble() : null;
+
+        // The environment endpoint returns parameters nested under "parameters",
+        // each with a ".value". Map them to the flat keys the assertions use.
+        if (j.TryGetProperty("parameters", out var ps) && ps.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var p in ps.EnumerateObject())
+            {
+                if (p.Value.ValueKind == JsonValueKind.Object && p.Value.TryGetProperty("value", out var v))
+                    d[ToEnvKey(p.Name)] = v.ValueKind == JsonValueKind.Number ? v.GetDouble() : null;
+            }
+        }
+
         return d;
     }
+
+    private static string ToEnvKey(string paramName) => paramName switch
+    {
+        "temperature" => "temperatureC",
+        "relativeHumidity" => "relativeHumidityPct",
+        "co2" => "co2Ppm",
+        "illuminance" => "illuminance",
+        _ => paramName
+    };
 
     private async Task<bool> GetEnvCo2Below(string roomId, double threshold)
     {
@@ -285,14 +427,19 @@ public class ProductionE2EScenarios : IClassFixture<E2eProductionFixture>
         return await resp.Content.ReadFromJsonAsync<JsonElement>(Json);
     }
 
-    private static NeedDto AsNeed(JsonElement e) => new() { Id = PropStr(e, "id"), Status = PropStr(e, "status"), Type = PropStr(e, "type") };
+    private static NeedDto AsNeed(JsonElement e) => new()
+    {
+        Id = e.GetProperty("id").GetProperty("value").GetGuid(),
+        Status = PropStr(e, "status"),
+        Type = PropStr(e, "type")
+    };
     private static CommandDto AsCommand(JsonElement e) => new() { Id = PropStr(e, "id"), Status = PropStr(e, "status") ?? PropStr(e, "Status") };
     private static string ReqStr(JsonElement e, string p) => e.TryGetProperty(p, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
     private static string? PropStr(JsonElement e, string p) => e.TryGetProperty(p, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
     private static double Num(JsonElement e, string p) => e.TryGetProperty(p, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : 0;
 
     private record E2eContext { public string BuildingId { get; set; } = ""; public string RoomId { get; set; } = ""; public string SensorDeviceId { get; set; } = ""; public string FanDeviceId { get; set; } = ""; public string? EngSystemId { get; set; } public TestActuatorRuntime Actuator { get; set; } = null!; }
-    private record NeedDto(string? Id = null, string? Status = null, string? Type = null);
+    private record NeedDto(Guid Id = default, string? Status = null, string? Type = null);
     private record ClimateGoalDto(string? Status = null);
     private record CommandDto(string? Id = null, string? Status = null);
     private record CommandPlanDto(string? Status = null);

@@ -22,7 +22,7 @@ npm install
 npm run dev
 ```
 
-Приложение будет доступно на `http://localhost:5173`.
+Приложение будет доступно на `http://localhost:5173`. По умолчанию dev-сервер использует тестовые данные без бэкенда; `npm run dev` подготавливает service worker для MSW.
 
 ## Команды
 
@@ -40,7 +40,7 @@ npm run dev
 См. `.env.example`:
 
 - `VITE_API_BASE_URL` — URL API (по умолчанию `/api/v1` через proxy)
-- `VITE_ENABLE_MOCKS` — включение MSW (`true` для разработки)
+- `VITE_ENABLE_MOCKS` — в dev-режиме по умолчанию `true`; установи `false` в `.env.local` и перезапусти Vite для работы с реальным API. Production-сборка всегда использует реальный API.
 - `VITE_DEFAULT_BUILDING_ID` — ID здания по умолчанию
 
 ## Маршруты

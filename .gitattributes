@@ -2,7 +2,7 @@
 * text=auto
 
 # C# project files
-*.cs diff=csharp
+*.cs text eol=lf diff=csharp
 *.csproj text=merge=union
 
 # Scripts

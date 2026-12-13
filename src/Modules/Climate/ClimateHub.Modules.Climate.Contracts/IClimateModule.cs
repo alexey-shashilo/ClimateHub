@@ -78,10 +78,31 @@ public record ClimatePlanResultDtoFull(
     ClimatePlanDto? Plan,
     ConflictResolutionResultDto? ConflictResult);
 
+public record ClimateNeedExecutionScope(string CapabilityCode, bool IsManualRequest = false);
+
+public enum ClimateNeedPlanOutcome { Pending, Succeeded, Failed }
+
+public record ClimateNeedPlanStatus(ClimateNeedPlanOutcome Outcome,
+    DateTimeOffset? DispatchStartedAt = null, string? FailureCode = null);
+
 public interface IClimateModule
 {
     Task<ClimatePlanResultDtoFull> PlanRoomAsync(RoomId roomId,
         string profile = "Comfort", CancellationToken ct = default);
+
+    /// <summary>
+    /// Executes only the scoped Need capability. An omitted scope authorizes no dispatch.
+    /// </summary>
+    Task<ClimatePlanResultDtoFull> PlanRoomAndExecuteAsync(RoomId roomId,
+        string needId, string profile = "Comfort", CancellationToken ct = default,
+        ClimateNeedExecutionScope? scope = null);
+
+    Task<bool> IsPlanSafeToRetryAsync(RoomId roomId, string needId, string planId,
+        CancellationToken ct = default);
+
+    /// <summary>Reads durable evidence for the given Need's exact linked plan and capability.</summary>
+    Task<ClimateNeedPlanStatus?> GetNeedPlanStatusAsync(RoomId roomId, string needId, string planId,
+        string capabilityCode, CancellationToken ct = default);
 
     Task<ClimateGoalDto> GetGoalForRoomAsync(RoomId roomId,
         CancellationToken ct = default);

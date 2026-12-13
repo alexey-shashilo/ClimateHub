@@ -142,6 +142,43 @@ public class DependencyRuleTests
     }
 
     [Fact]
+    public void NoGuidEmptySentinelForScopedIdentifiers()
+    {
+        // Building-scoped aggregate identifiers must never fall back to Guid.Empty, because
+        // that can silently break multi-building routing, authorization and audit correlation.
+        var srcDir = FindSourceDir();
+        var csFiles = Directory.GetFiles(srcDir, "*.cs", SearchOption.AllDirectories)
+            .Where(f => !f.Contains("obj") && !f.Contains("bin") && !f.Contains("Migrations") && !f.Contains("node_modules"));
+
+        var suspicious = new string[]
+        {
+            "BuildingId",
+            "DeviceId",
+        };
+
+        foreach (var file in csFiles)
+        {
+            var content = File.ReadAllText(file, System.Text.Encoding.UTF8);
+            var lines = content.Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                var line = lines[i];
+                if (!line.Contains("Guid.Empty")) continue;
+
+                foreach (var idType in suspicious)
+                {
+                    // Match "XxxId.Id" forms like BuildingId.From, DeviceId.From or a ternary
+                    // that fabricates an identifier from Guid.Empty.
+                    if (line.Contains(idType) && line.Contains(".From("))
+                    {
+                        Assert.Fail($"File {file} line {i + 1}: {idType}.From(Guid.Empty) is forbidden as a sentinel");
+                    }
+                }
+            }
+        }
+    }
+
+    [Fact]
     public void NoDuplicateCapabilityCodes()
     {
         var srcDir = FindSourceDir();

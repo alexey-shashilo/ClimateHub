@@ -126,11 +126,14 @@ public class InternalEventOutboxWorker : BackgroundService
                             row.OccurredAt, row.Payload, row.Headers,
                             row.CorrelationId, row.CausationId);
 
-                        await dispatcher.DispatchAsync(envelope, stoppingToken);
-
-                        // Append to SSE event log
-                        if (row.EventType.StartsWith("need.") || row.EventType.StartsWith("climate.")
-                            || row.EventType.StartsWith("engineering.command-plan."))
+                        // Project before dispatch so a failing business handler does not hide
+                        // the durable event. Append is idempotent when the outbox retries.
+                        if (row.BuildingId.HasValue &&
+                            (row.EventType.StartsWith("environment.", StringComparison.Ordinal)
+                             || row.EventType.StartsWith("need.", StringComparison.Ordinal)
+                             || row.EventType.StartsWith("command.", StringComparison.Ordinal)
+                             || row.EventType.StartsWith("climate.", StringComparison.Ordinal)
+                             || row.EventType.StartsWith("engineering.command-plan.", StringComparison.Ordinal)))
                         {
                             await sseRepo.AppendAsync(
                                 row.EventId, row.EventType,
@@ -138,6 +141,7 @@ public class InternalEventOutboxWorker : BackgroundService
                                 row.Payload, row.OccurredAt, stoppingToken);
                         }
 
+                        await dispatcher.DispatchAsync(envelope, stoppingToken);
                         await outboxRepo.MarkProcessedAsync(row.Id, stoppingToken);
                         _logger.LogDebug("Dispatched event {EventId} type {Type}", row.EventId, row.EventType);
                     }
