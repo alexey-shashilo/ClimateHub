@@ -8,19 +8,72 @@ on:
 
 jobs:
   docker-images:
-    name: Docker image (${{ matrix.image }})
+    name: Docker image bundle
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        image: [api, gateway, migrator, caddy]
+    needs: build-and-publish
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build image
+      - name: Build and verify Docker image bundle
+        shell: bash
         env:
-          IMAGE: ${{ matrix.image }}
-        run: docker build --tag "climatehub/$IMAGE:latest" --file "deploy/docker/Dockerfile.$IMAGE" .
+          CLIMATE_HUB_VERSION: ${{ github.sha }}
+        run: |
+          archive="$RUNNER_TEMP/climatehub-images.tar.gz"
+          manifest="$RUNNER_TEMP/climatehub-images.tsv"
+          config=$(docker compose --env-file deploy/.env.example -f deploy/docker-compose.production.yml config --format json)
+          tags=()
+          declare -A expected_ids
+          for image in api gateway migrator caddy; do
+            service="$image"
+            if [[ "$image" == gateway ]]; then service=device-gateway; fi
+            tag="climatehub/$image:$CLIMATE_HUB_VERSION"
+            actual=$(jq -er --arg service "$service" '.services[$service].image' <<< "$config")
+            if [[ "$actual" != "$tag" ]]; then
+              echo "Compose service $service selects $actual; expected $tag" >&2
+              exit 1
+            fi
+            if [[ "$service" == api || "$service" == device-gateway ]]; then
+              jq -e --arg service "$service" \
+                '.services[$service].depends_on.migrator.condition == "service_completed_successfully" and .services[$service].depends_on.migrator.required == true' \
+                <<< "$config" > /dev/null || { echo "$service must wait for successful migrations" >&2; exit 1; }
+            fi
+            docker build --tag "$tag" --file "deploy/docker/Dockerfile.$image" .
+            tags+=("$tag")
+            expected_ids[$tag]=$(docker image inspect --format '{{.Id}}' "$tag")
+          done
+          docker save "${tags[@]}" | gzip > "$archive"
+          docker image rm "${tags[@]}"
+          docker load --input "$archive"
+          printf 'commit\timage_tag\timage_id\n' > "$manifest"
+          for tag in "${tags[@]}"; do
+            actual_id=$(docker image inspect --format '{{.Id}}' "$tag")
+            if [[ "$actual_id" != "${expected_ids[$tag]}" ]]; then
+              echo "Image ID mismatch for $tag: expected ${expected_ids[$tag]}, got $actual_id" >&2
+              exit 1
+            fi
+            printf '%s\t%s\t%s\n' "$CLIMATE_HUB_VERSION" "$tag" "$actual_id" >> "$manifest"
+          done
+
+      - name: Generate and verify bundle checksum
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          sha256sum climatehub-images.tar.gz climatehub-images.tsv > climatehub-images.tar.gz.sha256
+          sha256sum --check --strict climatehub-images.tar.gz.sha256
+
+      - name: Upload image bundle
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-images-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/climatehub-images.tar.gz
+            ${{ runner.temp }}/climatehub-images.tar.gz.sha256
+            ${{ runner.temp }}/climatehub-images.tsv
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
 
   full-test-suite:
     runs-on: ubuntu-latest
@@ -144,7 +197,7 @@ jobs:
 
   build-and-publish:
     runs-on: ubuntu-latest
-    needs: [mqtt-tests, e2e-tests, frontend, docker-images]
+    needs: [mqtt-tests, e2e-tests, frontend]
 
     steps:
       - uses: actions/checkout@v4

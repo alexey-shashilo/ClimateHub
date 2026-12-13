@@ -101,6 +101,8 @@ services:
       Jwt__Audience: ${JWT_AUDIENCE:-climate-hub-api}
       Jwt__SigningKey: ${JWT_SIGNING_KEY:?JWT_SIGNING_KEY is required}
     depends_on:
+      migrator:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       mosquitto:
@@ -133,6 +135,8 @@ services:
       InfluxDb__Organization: ${INFLUXDB_ORG:-climate-hub}
       InfluxDb__Bucket: ${INFLUXDB_BUCKET:-climate-hub}
     depends_on:
+      migrator:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       mosquitto:
@@ -211,6 +215,7 @@ services:
     restart: unless-stopped
 
   caddy:
+    image: climatehub/caddy:${CLIMATE_HUB_VERSION:-latest}
     build:
       context: ..
       dockerfile: deploy/docker/Dockerfile.caddy
