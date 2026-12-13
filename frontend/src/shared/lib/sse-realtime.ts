@@ -1,45 +1,125 @@
-import type { RealtimeEventHandler, RealtimeEventSource, Unsubscribe } from './realtime';
+import { apiBaseUrl, ApiError } from '@shared/api/http';
+import { browserSession } from '@shared/api/session';
 
-export class SseRealtimeEventSource implements RealtimeEventSource {
-  private url: string;
-  private eventSource: EventSource | null = null;
-  private handlers: Set<RealtimeEventHandler> = new Set();
+interface Frame {
+  event: string;
+  data: string;
+  id?: string;
+}
 
-  constructor(baseUrl: string) {
-    this.url = baseUrl;
+interface EnvironmentEvent {
+  type: 'environment.updated' | 'environment.state.changed';
+  roomId: string;
+}
+
+async function readFrames(body: ReadableStream<Uint8Array>, signal: AbortSignal, onFrame: (frame: Frame) => void) {
+  const reader = body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, { once: true });
+  if (signal.aborted) cancel();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let event = '';
+  let data: string[] = [];
+  let id: string | undefined;
+
+  function readLine(line: string) {
+    if (line === '') {
+      if (data.length || id !== undefined) onFrame({ event, data: data.join('\n'), id });
+      event = '';
+      data = [];
+      id = undefined;
+      return;
+    }
+    const colon = line.indexOf(':');
+    const field = colon < 0 ? line : line.slice(0, colon);
+    const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
+    if (field === 'event') event = value;
+    if (field === 'data') data.push(value);
+    if (field === 'id' && !value.includes('\0')) id = value;
   }
 
-  async connect(): Promise<void> {
-    if (this.eventSource) return;
-    return new Promise((resolve, reject) => {
-      const es = new EventSource(this.url);
-      es.onopen = () => resolve();
-      es.onerror = (err) => reject(err);
+  try {
+    while (!signal.aborted) {
+      const { value, done } = await reader.read();
+      if (signal.aborted) break;
+      buffer += decoder.decode(value, { stream: !done });
+      // Defer a trailing CR: the LF of a CRLF pair may arrive in the next chunk.
+      const endings = /\r\n|\n|\r(?!$)/g;
+      let start = 0;
+      for (const match of buffer.matchAll(endings)) {
+        readLine(buffer.slice(start, match.index));
+        start = match.index + match[0].length;
+      }
+      buffer = buffer.slice(start);
+      if (done) {
+        if (buffer.endsWith('\r')) readLine(buffer.slice(0, -1));
+        break;
+      }
+    }
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
+}
 
-      es.addEventListener('environment.updated', (event: MessageEvent) => {
-        try {
-          const data = JSON.parse(event.data);
-          const parsed = {
-            type: 'environment.updated',
-            roomId: data.roomId,
-            timestamp: data.timestamp,
-            data,
-          };
-          this.handlers.forEach(h => h(parsed));
-        } catch { /* skip malformed messages */ }
+function parseEnvironmentEvent(frame: Frame): EnvironmentEvent | undefined {
+  if (frame.event !== 'environment') return;
+  let payload: Partial<EnvironmentEvent> | null;
+  try { payload = JSON.parse(frame.data); } catch { return; }
+  if (typeof payload?.roomId === 'string' &&
+    (payload.type === 'environment.updated' || payload.type === 'environment.state.changed')) {
+    return { type: payload.type, roomId: payload.roomId };
+  }
+}
+
+function waitToReconnect(delay: number, signal: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, delay);
+    signal.addEventListener('abort', finish, { once: true });
+  });
+}
+
+export async function streamEnvironmentEvents(signal: AbortSignal, onEvent: (event: EnvironmentEvent) => void) {
+  let lastEventId = '';
+  let backoff = 2_000;
+  while (!signal.aborted) {
+    let delay = backoff;
+    try {
+      const response = await browserSession.fetch(`${apiBaseUrl}/api/v1/events/all`, {
+        headers: {
+          Accept: 'text/event-stream',
+          ...(lastEventId ? { 'Last-Event-ID': lastEventId } : {}),
+        },
+        signal,
       });
-
-      this.eventSource = es;
-    });
-  }
-
-  async disconnect(): Promise<void> {
-    this.eventSource?.close();
-    this.eventSource = null;
-  }
-
-  subscribe(handler: RealtimeEventHandler): Unsubscribe {
-    this.handlers.add(handler);
-    return () => { this.handlers.delete(handler); };
+      const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+      if (response.status !== 200 || type !== 'text/event-stream' || !response.body) {
+        void response.body?.cancel().catch(() => {});
+        if (response.status === 429) delay = 60_000;
+        else if (response.status !== 408 && response.status < 500) return;
+      } else {
+        await readFrames(response.body, signal, (frame) => {
+          backoff = 2_000;
+          if (frame.id !== undefined && /^(?:[1-9]\d*)?$/.test(frame.id)) lastEventId = frame.id;
+          const event = parseEnvironmentEvent(frame);
+          if (event) onEvent(event);
+        });
+        delay = backoff;
+      }
+    } catch (error) {
+      if (error instanceof ApiError && error.status < 500) {
+        if (error.status === 429) delay = 60_000;
+        else if (error.status !== 408) return;
+      }
+    }
+    await waitToReconnect(delay, signal);
+    backoff = Math.min(backoff * 2, 30_000);
   }
 }

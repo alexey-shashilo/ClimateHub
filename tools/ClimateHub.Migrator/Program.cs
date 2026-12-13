@@ -1,7 +1,7 @@
 using ClimateHub.Modules.Building.Infrastructure;
 using ClimateHub.Modules.Devices.Infrastructure;
 using ClimateHub.Modules.Environment.Infrastructure;
-using Microsoft.EntityFrameworkCore;
+using ClimateHub.Migrator;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Serilog;
@@ -24,6 +24,16 @@ try
     Log.Information("ClimateHub migrator starting");
 
     var seed = args.Contains("--seed");
+    if (args.Contains("--preflight"))
+    {
+        if (seed)
+            throw new ArgumentException("--preflight cannot be combined with --seed");
+
+        await MigrationRunner.CheckPreflightAsync(connectionString);
+        Log.Information("Migration preflight passed. No changes were applied");
+        return 0;
+    }
+
     if (seed)
     {
         var env = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT")
@@ -36,19 +46,13 @@ try
         }
     }
 
-    using var provider = ClimateHub.Migrator.MigrationRunner.BuildServices(connectionString).BuildServiceProvider();
-
-    foreach (var ctx in ClimateHub.Migrator.MigrationRunner.AllContexts(provider))
-    {
-        Log.Information("Migrating {DbContext}", ctx.GetType().Name);
-        await ctx.Database.MigrateAsync();
-        Log.Information("Migration complete for {DbContext}", ctx.GetType().Name);
-    }
+    await MigrationRunner.ApplyAllAsync(connectionString);
 
     Log.Information("All migrations applied successfully");
 
     if (seed)
     {
+        using var provider = MigrationRunner.BuildServices(connectionString).BuildServiceProvider();
         await ClimateHub.Api.Seeding.SeedDevelopmentData.SeedAsync(
             provider.GetRequiredService<BuildingDbContext>(),
             provider.GetRequiredService<DevicesDbContext>(),

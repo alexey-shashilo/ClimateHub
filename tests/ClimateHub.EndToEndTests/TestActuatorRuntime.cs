@@ -62,7 +62,7 @@ public class TestActuatorRuntime : IAsyncDisposable
         _publisher.ConnectedAsync += _ => { _ready.TrySetResult(); return Task.CompletedTask; };
     }
 
-    public TaskCompletionSource CommandReceived => new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource CommandReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public async Task StartAsync()
     {
@@ -313,6 +313,7 @@ public class TestActuatorRuntime : IAsyncDisposable
 
     private async Task PublishEvent(string eventType, object payload)
     {
+        var eventPayload = JsonSerializer.SerializeToElement(payload);
         var envelope = JsonSerializer.Serialize(new
         {
             messageId = Guid.NewGuid().ToString(),
@@ -320,7 +321,7 @@ public class TestActuatorRuntime : IAsyncDisposable
             protocolVersion = "1.0",
             buildingId = _buildingId,
             deviceId = _deviceId,
-            commandId = "",
+            commandId = eventPayload.GetProperty("commandId").GetString(),
             attemptNumber = 1,
             createdAt = DateTimeOffset.UtcNow.ToString("O"),
             payload

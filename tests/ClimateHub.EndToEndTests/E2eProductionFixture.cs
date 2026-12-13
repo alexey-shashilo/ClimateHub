@@ -6,11 +6,9 @@ using ClimateHub.Modules.Commands.Infrastructure;
 using ClimateHub.Modules.Devices.Infrastructure;
 using ClimateHub.Modules.Environment.Infrastructure;
 using ClimateHub.Modules.Needs;
-using ClimateHub.Modules.Needs.Infrastructure;
+using ClimateHub.Modules.Needs.Domain;
 using ClimateHub.Modules.Climate;
-using ClimateHub.Modules.Climate.Infrastructure;
 using ClimateHub.Modules.EngineeringSystems;
-using ClimateHub.Modules.EngineeringSystems.Infrastructure;
 using DotNet.Testcontainers.Builders;
 using DotNet.Testcontainers.Containers;
 using Microsoft.AspNetCore.Hosting;
@@ -108,6 +106,13 @@ public class E2eProductionFixture : WebApplicationFactory<Program>, IAsyncLifeti
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
+        builder.ConfigureServices(services =>
+        {
+            var options = AntiOscillationOptions.Default;
+            options.Co2.MinimumViolationDuration = TimeSpan.FromSeconds(1);
+            options.Co2.MinimumSatisfactionDuration = TimeSpan.FromSeconds(2);
+            services.AddSingleton(options);
+        });
         builder.UseSetting("Jwt:SigningKey", "test-signing-key-that-is-at-least-32-characters-long");
         builder.UseSetting("Jwt:Issuer", "ClimateHub");
         builder.UseSetting("Jwt:Audience", "ClimateHub.Api");
@@ -150,10 +155,7 @@ public class E2eProductionFixture : WebApplicationFactory<Program>, IAsyncLifeti
         builder.Services.AddBuildingModule(PostgresConnectionString);
         builder.Services.AddDevicesModule(PostgresConnectionString);
         builder.Services.AddEnvironmentModule(PostgresConnectionString);
-        builder.Services.AddCommandsModule(PostgresConnectionString);
-        builder.Services.AddNeedsModule(PostgresConnectionString);
-        builder.Services.AddClimateModule(PostgresConnectionString);
-        builder.Services.AddEngineeringSystemsModule(PostgresConnectionString);
+        builder.Services.AddCommandsModule(PostgresConnectionString, runWorkers: false);
         builder.Services.AddScoped<ClimateHub.DeviceGateway.Services.TelemetryIngestionHandler>();
         builder.Services.AddScoped<ClimateHub.DeviceGateway.Services.CommandEventConsumer>();
         builder.Services.AddSingleton<ClimateHub.DeviceGateway.GatewayRuntimeState>();

@@ -1,4 +1,5 @@
 using ClimateHub.Modules.Climate.Domain.ClimateGoals;
+using ClimateHub.Modules.Climate.Domain.Repositories;
 using ClimateHub.Modules.Environment.Contracts;
 using ClimateHub.Modules.Needs.Contracts;
 using ClimateHub.SharedKernel.Primitives;
@@ -10,19 +11,25 @@ public class GoalPlanner
     private readonly IRoomEnvironmentStateReader _envReader;
     private readonly IRoomPolicyReader _policyReader;
     private readonly IRoomBuildingResolver _roomBuildingResolver;
+    private readonly IClimateGoalRepository _goalRepo;
 
     public GoalPlanner(IRoomEnvironmentStateReader envReader, IRoomPolicyReader policyReader,
-        IRoomBuildingResolver roomBuildingResolver)
+        IRoomBuildingResolver roomBuildingResolver, IClimateGoalRepository goalRepo)
     {
         _envReader = envReader;
         _policyReader = policyReader;
         _roomBuildingResolver = roomBuildingResolver;
+        _goalRepo = goalRepo;
     }
 
     public async Task<ClimateGoal> CreateOrUpdateGoalAsync(RoomId roomId,
         StrategyProfile profile = StrategyProfile.Comfort,
         CancellationToken ct = default)
     {
+        var existing = await _goalRepo.GetByRoomAsync(roomId, ct);
+        if (existing?.ActiveClimatePlanId is not null)
+            return existing;
+
         var buildingId = await _roomBuildingResolver.ResolveBuildingIdAsync(roomId, ct);
         if (buildingId is null)
             throw new InvalidOperationException($"No building found for room {roomId}");
@@ -35,20 +42,29 @@ public class GoalPlanner
         var (co2, co2Max) = GetCo2Targets(profile, policy);
         var illuminance = GetIlluminanceTarget(profile, policy);
 
-        var goal = ClimateGoal.Create(
+        var goal = existing ?? ClimateGoal.Create(
             buildingId.Value, roomId,
             temp, tempMin, tempMax,
             hum, humMin, humMax,
             co2, co2Max, illuminance,
             profile);
 
-        var tempParam = parameters.FirstOrDefault(p => p.Parameter == "temperature");
-        var humParam = parameters.FirstOrDefault(p => p.Parameter == "humidity");
-        var co2Param = parameters.FirstOrDefault(p => p.Parameter == "co2");
+        if (existing is not null)
+        {
+            goal.UpdateTargets(tempMin, tempMax, humMin, humMax, co2Max, profile);
+            goal.UpdatePreferredTargets(temp, hum, co2, illuminance);
+        }
 
-        goal.UpdateCurrentConditions(
-            tempParam?.Value, humParam?.Value, co2Param?.Value, null);
+        double? Read(string parameter) => parameters.FirstOrDefault(p => p.Parameter == parameter
+            && p.Value is double value && double.IsFinite(value)
+            && p.Quality is not ("sensorError" or "rejected" or "unknown"))?.Value;
 
+        goal.UpdateCurrentConditions(Read("temperature"), Read("humidity"), Read("co2"), null);
+
+        if (existing is null)
+            await _goalRepo.AddAsync(goal, ct);
+        else
+            await _goalRepo.UpdateAsync(goal, ct);
         return goal;
     }
 

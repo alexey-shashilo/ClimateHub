@@ -16,13 +16,16 @@ import {
 import { useDisclosure } from '@mantine/hooks';
 import { IconBuilding, IconDeviceAnalytics, IconPlus, IconHome, IconAlertTriangle, IconBuildingFactory, IconFiles } from '@tabler/icons-react';
 import { useBuildings, useCreateBuilding } from '@features/building-navigation/hooks';
+import { buildingLoadError } from '@features/building-navigation/building-load-error';
 import { ThemeSwitcher } from '@shared/theme/ThemeSwitcher';
+import { mocksEnabled } from '@shared/api/http';
+import { browserSession } from '@shared/api/session';
 import type { BuildingSummary } from '@shared/types/domain';
 
 export function AppLayout() {
   const [opened, { toggle }] = useDisclosure();
   const navigate = useNavigate();
-  const { data: buildings, isLoading } = useBuildings();
+  const { data: buildings, isPending, isError, error } = useBuildings();
   const params = useParams();
   const buildingName = buildings?.[0]?.name ?? 'Climate Hub';
   const [createOpen, setCreateOpen] = useState(false);
@@ -47,6 +50,7 @@ export function AppLayout() {
           <Group gap={4}>
             <Text size="xs" c="dimmed" visibleFrom="sm">{buildingName}</Text>
             <ThemeSwitcher />
+            {!mocksEnabled && <Button variant="subtle" size="xs" onClick={() => void browserSession.signOut()}>Sign out</Button>}
           </Group>
         </Group>
       </AppShell.Header>
@@ -76,8 +80,10 @@ export function AppLayout() {
             childrenOffset={28}
             defaultOpened
           >
-            {isLoading ? (
+            {isPending ? (
               <Text size="sm" c="dimmed" px="md" py="xs">Загрузка...</Text>
+            ) : isError ? (
+              <Text size="sm" c="red" px="md" py="xs">{buildingLoadError(error)}</Text>
             ) : !buildings?.length ? (
               <>
                 <Text size="sm" c="dimmed" px="md" py="xs">Нет зданий</Text>

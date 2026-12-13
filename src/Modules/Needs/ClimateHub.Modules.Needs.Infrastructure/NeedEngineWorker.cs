@@ -102,6 +102,9 @@ public class NeedEngineWorker : BackgroundService
                 {
                     if (stoppingToken.IsCancellationRequested) break;
 
+                    // The linked-plan path handles absent/stale telemetry without inferring dispatch failure.
+                    if (NeedEvaluationService.IsClimateLinked(dto.SelectedEngineeringSystemId, dto.ActiveCommandPlanId)) continue;
+
                     if (dto.CooldownUntil.HasValue && dto.CooldownUntil.Value <= now && dto.Status == "Detected")
                     {
                         var need = await needRepo.GetByIdAsync(dto.Id, stoppingToken);
@@ -120,7 +123,8 @@ public class NeedEngineWorker : BackgroundService
                     }
 
                     // Handle stale data -> blocked
-                    if (dto.Status is "Detected" or "Planning" or "Planned" or "Executing" or "WaitingForEffect")
+                    // A planning attempt without a recorded outcome may have reached Climate.
+                    if (dto.Status is "Detected" or "Planned" or "Executing" or "WaitingForEffect")
                     {
                         if (dto.LastEvaluationAt.HasValue && now - dto.LastEvaluationAt.Value > TimeSpan.FromMinutes(10))
                         {

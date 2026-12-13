@@ -14,12 +14,13 @@ public class CapabilityRouter
         _systemRepo = systemRepo;
     }
 
-    public async Task<CapabilityRoutingResult> RouteAsync(RoomId roomId, string needType,
+    public async Task<CapabilityRoutingResult> RouteAsync(BuildingId buildingId, RoomId roomId, string needType,
         CancellationToken ct = default)
     {
         // The caller passes the engineering capability code (e.g. "eng.co2.reduce") directly.
         var engCapability = needType;
-        var systems = await _systemRepo.GetByCapabilityAsync(engCapability, ct);
+        var systems = (await _systemRepo.GetByCapabilityAsync(engCapability, ct))
+            .Where(s => s.BuildingId == buildingId).ToList();
         if (systems.Count == 0)
             return new CapabilityRoutingResult(null, EngineeringErrors.EngineeringCapabilityNotFound,
                 $"No engineering system supports {engCapability}");
@@ -56,7 +57,7 @@ public class CapabilityRouter
         if (coveringZone is not null && coveringZone.PreferredEngineeringSystemId.HasValue && coveringZone.PreferredEngineeringSystemId.Value != selected.Id)
         {
             var preferred = await _systemRepo.GetByIdAsync(coveringZone.PreferredEngineeringSystemId.Value, ct);
-            if (preferred is not null &&
+            if (preferred is not null && preferred.BuildingId == buildingId &&
                 preferred.Lifecycle == LifecycleStatus.Active &&
                 preferred.OperationalStatus == OperationalStatus.Available &&
                 preferred.HasCapability(engCapability))
@@ -259,23 +260,22 @@ public class ResourceManager
         }
 
         plan.Reserve();
-        await _systemRepo.UpdateAsync(system, ct);
         await _planRepo.UpdateAsync(plan, ct);
         return new ResourceReservationResult(true, null);
     }
 
     public async Task ReleaseAsync(CommandPlan plan, CancellationToken ct = default)
     {
-        var system = await _systemRepo.GetByIdAsync(plan.EngineeringSystemId, ct);
-        if (system is null) return;
-
-        foreach (var allocation in plan.ResourceAllocations)
+        if (plan.MarkResourcesReleased())
         {
-            var resource = system.GetResource(allocation.ResourceCode);
-            resource?.Release(allocation.Amount);
+            var system = await _systemRepo.GetByIdAsync(plan.EngineeringSystemId, ct)
+                ?? throw new InvalidOperationException("Cannot release a reservation without its engineering system.");
+            foreach (var allocation in plan.ResourceAllocations)
+                system.GetResource(allocation.ResourceCode)?.ReleaseReservation(allocation.Amount);
         }
 
-        await _systemRepo.UpdateAsync(system, ct);
+        // The plan, release marker and resource counters share one tracked EF unit of work.
+        await _planRepo.UpdateAsync(plan, ct);
     }
 }
 

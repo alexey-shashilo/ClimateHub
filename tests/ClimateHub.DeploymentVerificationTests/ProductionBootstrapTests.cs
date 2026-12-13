@@ -237,7 +237,7 @@ internal sealed class BootstrapGatewayHarness(string connString, string mqttHost
         builder.Services.AddBuildingModule(connString);
         builder.Services.AddDevicesModule(connString);
         builder.Services.AddEnvironmentModule(connString);
-        builder.Services.AddCommandsModule(connString);
+        builder.Services.AddCommandsModule(connString, runWorkers: false);
         builder.Services.AddScoped<TelemetryIngestionHandler>();
         builder.Services.AddScoped<CommandEventConsumer>();
         builder.Services.AddSingleton<GatewayRuntimeState>();

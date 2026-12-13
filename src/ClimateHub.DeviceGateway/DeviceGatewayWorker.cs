@@ -43,10 +43,15 @@ public class DeviceGatewayWorker : BackgroundService
         var factory = new MqttClientFactory();
         _mqttClient = factory.CreateMqttClient();
 
-        var options = new MqttClientOptionsBuilder()
+        var builder = new MqttClientOptionsBuilder()
             .WithTcpServer(_mqttOptions.Value.Host, _mqttOptions.Value.Port)
             .WithClientId(_mqttOptions.Value.ClientId ?? "climate-hub-device-gateway")
-            .WithCleanSession().Build();
+            .WithCleanSession();
+        if (!string.IsNullOrEmpty(_mqttOptions.Value.Username))
+            builder.WithCredentials(_mqttOptions.Value.Username, _mqttOptions.Value.Password);
+        if (_mqttOptions.Value.UseTls)
+            builder.WithTlsOptions(tls => tls.UseTls());
+        var options = builder.Build();
 
         _mqttClient.ConnectedAsync += async e =>
         {
@@ -55,15 +60,14 @@ public class DeviceGatewayWorker : BackgroundService
             await SubscribeAsync(stoppingToken);
         };
 
-        _mqttClient.DisconnectedAsync += async e =>
+        _mqttClient.DisconnectedAsync += e =>
         {
             _logger.LogWarning("Disconnected: {Reason}", e.Reason);
             _runtimeState.MarkMqttDisconnected();
-            if (!stoppingToken.IsCancellationRequested)
-                await ConnectWithRetryAsync(options, stoppingToken);
+            return Task.CompletedTask;
         };
 
-        _mqttClient.ApplicationMessageReceivedAsync += e =>
+        _mqttClient.ApplicationMessageReceivedAsync += async e =>
         {
             var topic = e.ApplicationMessage.Topic;
             var payload = Encoding.UTF8.GetString(e.ApplicationMessage.Payload.FirstSpan);
@@ -71,21 +75,30 @@ public class DeviceGatewayWorker : BackgroundService
             if (topic.Contains("/telemetry/"))
                 _telemetryChannel.Writer.TryWrite((topic, payload, "telemetry"));
             else if (topic.Contains("/command/"))
-                _commandChannel.Writer.TryWrite((topic, payload, "command"));
-            return Task.CompletedTask;
+                await _commandChannel.Writer.WriteAsync((topic, payload, "command"), stoppingToken);
         };
 
         var telemetryTask = ConsumeTelemetryAsync(stoppingToken);
         var commandTask = ConsumeCommandsAsync(stoppingToken);
-        await ConnectWithRetryAsync(options, stoppingToken);
+        var connectionTask = MaintainConnectionAsync(options, stoppingToken);
 
         // Wait for steady state: connected + consumers running. If a consumer faults,
         // surface it through the runtime state so /health/live reports 503.
-        await Task.WhenAll(telemetryTask, commandTask);
+        try { await Task.WhenAny(telemetryTask, commandTask, connectionTask).Unwrap(); }
+        finally
+        {
+            _runtimeState.MarkEventLoopEnded();
+            _runtimeState.MarkMqttDisconnected();
+        }
+    }
 
-        // Only reached when both consumer loops complete (cancellation or fault).
-        _runtimeState.MarkEventLoopEnded();
-        _runtimeState.MarkMqttDisconnected();
+    private async Task MaintainConnectionAsync(MqttClientOptions options, CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        do
+        {
+            if (!_mqttClient!.IsConnected) await ConnectWithRetryAsync(options, ct);
+        } while (await timer.WaitForNextTickAsync(ct));
     }
 
     private async Task ConsumeTelemetryAsync(CancellationToken ct)
@@ -127,7 +140,8 @@ public class DeviceGatewayWorker : BackgroundService
                 if (result.ResultCode == MqttClientConnectResultCode.Success) return;
                 _logger.LogWarning("MQTT connect returned {Result}", result.ResultCode);
             }
-            catch (Exception ex) { _logger.LogWarning(ex, "MQTT connect failed, retrying in {Delay}ms", delay); }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            { _logger.LogWarning(ex, "MQTT connect failed, retrying in {Delay}ms", delay); }
             await Task.Delay(delay, ct);
             delay = Math.Min(delay * 2, _mqttOptions.Value.ReconnectMaxDelayMs);
         }
@@ -150,10 +164,10 @@ public class DeviceGatewayWorker : BackgroundService
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("Device Gateway stopping");
+        await base.StopAsync(cancellationToken);
         _telemetryChannel.Writer.TryComplete();
         _commandChannel.Writer.TryComplete();
         if (_mqttClient?.IsConnected == true) await _mqttClient.DisconnectAsync(cancellationToken: cancellationToken);
         _mqttClient?.Dispose();
-        await base.StopAsync(cancellationToken);
     }
 }

@@ -45,7 +45,8 @@ public record CommandPlanStatusDto(
     string Status,
     string? FailureCode,
     DateTimeOffset CreatedAt,
-    DateTimeOffset? CompletedAt);
+    DateTimeOffset? CompletedAt,
+    bool IsFailureConfirmed = false);
 
 public enum EngineeringRouteResultStatus
 {
@@ -73,10 +74,9 @@ public interface IEngineeringSystemsModule
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Notifies the engineering orchestrator that the physical Command for
-    /// <paramref name="deviceId"/> reached a terminal state. On success the owning CommandPlan
-    /// is advanced and its reserved engineering resources are released.
+    /// Applies a terminal result to the step identified by <paramref name="commandId"/>.
+    /// If this finishes the owning plan, its reserved resources are released once.
     /// </summary>
-    Task NotifyCommandTerminalAsync(Guid commandId, Guid deviceId, string commandStatus,
+    Task NotifyCommandTerminalAsync(Guid commandId, string commandStatus,
         CancellationToken cancellationToken = default);
 }

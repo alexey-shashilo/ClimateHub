@@ -6,12 +6,6 @@ using ClimateHub.Modules.Building.Infrastructure;
 using ClimateHub.Modules.Commands.Infrastructure;
 using ClimateHub.Modules.Devices.Infrastructure;
 using ClimateHub.Modules.Environment.Infrastructure;
-using ClimateHub.Modules.Needs;
-using ClimateHub.Modules.Needs.Infrastructure;
-using ClimateHub.Modules.Climate;
-using ClimateHub.Modules.Climate.Infrastructure;
-using ClimateHub.Modules.EngineeringSystems;
-using ClimateHub.Modules.EngineeringSystems.Infrastructure;
 using DotNet.Testcontainers.Builders;
 using DotNet.Testcontainers.Containers;
 using Microsoft.AspNetCore.Hosting;
@@ -80,6 +74,7 @@ public class FullStackFixture : WebApplicationFactory<Program>, IAsyncLifetime
         PostgresConnectionString = $"Host={_postgres.Hostname};Port={_postgres.GetMappedPublicPort(5432)};Database=climate_hub_deploy;Username=climate_hub;Password=climate_hub_deploy;";
         MqttPort = _mqtt.GetMappedPublicPort(1883);
         InfluxDbUrl = $"http://{_influx.Hostname}:{_influx.GetMappedPublicPort(8086)}";
+        await ClimateHub.Migrator.MigrationRunner.ApplyAllAsync(PostgresConnectionString);
 
         AuthToken = GenerateAuthToken();
         ApiClient = CreateAuthenticatedClient();
@@ -103,13 +98,11 @@ public class FullStackFixture : WebApplicationFactory<Program>, IAsyncLifetime
         });
 
         gwBuilder.Services.AddClimateHubInfrastructure();
+        gwBuilder.Services.AddInternalEventProducerInfrastructure(PostgresConnectionString);
         gwBuilder.Services.AddBuildingModule(PostgresConnectionString);
         gwBuilder.Services.AddDevicesModule(PostgresConnectionString);
         gwBuilder.Services.AddEnvironmentModule(PostgresConnectionString);
-        gwBuilder.Services.AddCommandsModule(PostgresConnectionString);
-        gwBuilder.Services.AddNeedsModule(PostgresConnectionString);
-        gwBuilder.Services.AddClimateModule(PostgresConnectionString);
-        gwBuilder.Services.AddEngineeringSystemsModule(PostgresConnectionString);
+        gwBuilder.Services.AddCommandsModule(PostgresConnectionString, runWorkers: false);
         gwBuilder.Services.AddScoped<ClimateHub.DeviceGateway.Services.TelemetryIngestionHandler>();
         gwBuilder.Services.AddScoped<ClimateHub.DeviceGateway.Services.CommandEventConsumer>();
         gwBuilder.Services.AddSingleton<ClimateHub.DeviceGateway.GatewayRuntimeState>();
@@ -126,10 +119,10 @@ public class FullStackFixture : WebApplicationFactory<Program>, IAsyncLifetime
         return client;
     }
 
-    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    protected override IHost CreateHost(IHostBuilder builder)
     {
         builder.UseEnvironment("Test");
-        builder.ConfigureAppConfiguration((context, config) =>
+        builder.ConfigureHostConfiguration(config =>
         {
             config.AddInMemoryCollection(new Dictionary<string, string?>
             {
@@ -146,6 +139,7 @@ public class FullStackFixture : WebApplicationFactory<Program>, IAsyncLifetime
                 ["Jwt:Audience"] = "ClimateHub.Api",
             });
         });
+        return base.CreateHost(builder);
     }
 
     private async Task<IMqttClient> ConnectMqttAsync()
@@ -173,7 +167,9 @@ public class FullStackFixture : WebApplicationFactory<Program>, IAsyncLifetime
         var creds = new Microsoft.IdentityModel.Tokens.SigningCredentials(key, Microsoft.IdentityModel.Tokens.SecurityAlgorithms.HmacSha256);
         var token = new System.IdentityModel.Tokens.Jwt.JwtSecurityToken(
             issuer: "ClimateHub", audience: "ClimateHub.Api",
-            claims: [new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.NameIdentifier, "deploy-test")],
+            claims: new[] { "building_configure", "building_read", "device_register", "device_configure", "device_read", "environment_read" }
+                .Select(p => new System.Security.Claims.Claim("permission", p))
+                .Prepend(new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.NameIdentifier, "11111111-1111-1111-1111-111111111111")),
             expires: DateTime.UtcNow.AddHours(2), signingCredentials: creds);
         return new System.IdentityModel.Tokens.Jwt.JwtSecurityTokenHandler().WriteToken(token);
     }
@@ -202,8 +198,13 @@ public class DeploymentVerificationTests : IClassFixture<FullStackFixture>
     [Fact]
     public async Task Health_ReadinessEndpoint_Returns200()
     {
-        var resp = await _http.GetAsync("/health/ready");
-        Assert.Equal(System.Net.HttpStatusCode.OK, resp.StatusCode);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+        do
+        {
+            using var resp = await _http.GetAsync("/health/ready", timeout.Token);
+            if (resp.IsSuccessStatusCode) return;
+        } while (await timer.WaitForNextTickAsync(timeout.Token));
     }
 
     [Fact]
@@ -292,7 +293,8 @@ public class DeploymentVerificationTests : IClassFixture<FullStackFixture>
             protocolVersion = "1.0"
         });
         var sensorId = sensor.GetProperty("id").GetString()!;
-        await _http.PostAsJsonAsync($"/api/v1/devices/{sensorId}/assignments", new { roomId = room });
+        using var assignment = await _http.PostAsJsonAsync($"/api/v1/devices/{sensorId}/assignments", new { roomId = room });
+        assignment.EnsureSuccessStatusCode();
 
         var telemetry = System.Text.Json.JsonSerializer.Serialize(new
         {
@@ -315,10 +317,27 @@ public class DeploymentVerificationTests : IClassFixture<FullStackFixture>
         var pubResult = await _fixture.AdminMqtt.PublishAsync(msg);
         Assert.True(pubResult.IsSuccess);
 
-        await Task.Delay(3000);
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            do
+            {
+                using var response = await _http.GetAsync($"/api/v1/rooms/{room}/environment", timeout.Token);
+                if (response.StatusCode == System.Net.HttpStatusCode.NotFound) continue;
 
-        var envResp = await _http.GetAsync($"/api/v1/rooms/{room}/environment");
-        envResp.EnsureSuccessStatusCode();
+                response.EnsureSuccessStatusCode();
+                var environment = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: timeout.Token);
+                var parameters = environment.GetProperty("parameters");
+                Assert.Equal(23.5, parameters.GetProperty("temperature").GetProperty("value").GetDouble());
+                Assert.Equal(45.0, parameters.GetProperty("relativeHumidity").GetProperty("value").GetDouble());
+                return;
+            } while (await timer.WaitForNextTickAsync(timeout.Token));
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            Assert.Fail($"MQTT telemetry did not reach the environment API for room {room}.");
+        }
     }
 
     private async Task<string> CreateBuilding()

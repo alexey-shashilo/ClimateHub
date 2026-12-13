@@ -1,0 +1,12 @@
+**
+!Directory.Build.props
+!Directory.Packages.props
+!global.json
+!src/
+!src/**
+!tools/
+!tools/ClimateHub.Migrator/
+!tools/ClimateHub.Migrator/**
+**/bin/
+**/obj/
+**/.env*

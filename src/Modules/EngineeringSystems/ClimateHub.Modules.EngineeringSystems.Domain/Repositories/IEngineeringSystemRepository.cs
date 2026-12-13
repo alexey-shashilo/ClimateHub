@@ -20,6 +20,7 @@ public interface IEngineeringSystemRepository
 public interface ICommandPlanRepository
 {
     Task<CommandPlan?> GetByIdAsync(Guid id, CancellationToken ct = default);
+    Task<CommandPlan?> GetByCommandIdAsync(Guid commandId, CancellationToken ct = default);
     Task<IReadOnlyCollection<CommandPlan>> GetBySystemAsync(EngineeringSystemId systemId, CancellationToken ct = default);
     Task<IReadOnlyCollection<CommandPlan>> GetActiveAsync(CancellationToken ct = default);
     Task AddAsync(CommandPlan plan, CancellationToken ct = default);

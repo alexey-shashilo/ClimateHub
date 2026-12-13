@@ -1,130 +1,164 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Security.Claims;
+using System.Text.Json;
 using ClimateHub.Api.Authorization;
+using ClimateHub.Infrastructure.InternalEvents;
+using ClimateHub.Modules.Building.Domain.Repositories;
+using ClimateHub.Modules.IAM.Domain;
+using ClimateHub.SharedKernel.Primitives;
 
 namespace ClimateHub.Api.Endpoints;
 
 public static class SseEndpoints
 {
+    private const int BatchSize = 100;
+    private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(30);
+
     public static void MapSseEndpoints(this WebApplication app)
     {
-        app.MapGet("/api/v1/events/environment/{roomId}", async (
-            string roomId,
-            ClimateHub.Infrastructure.Events.EnvironmentEventBus eventBus,
-            HttpContext context,
-            CancellationToken ct) =>
+        app.MapGet("/api/v1/events/environment/{roomId}", async Task<IResult> (
+            string roomId, HttpContext context, CancellationToken ct) =>
         {
-            if (!Guid.TryParse(roomId, out var guid))
+            if (!TryGetUserId(context, out var userId))
+                return Results.Unauthorized();
+            if (!Guid.TryParse(roomId, out var id) || id == Guid.Empty)
                 return Results.BadRequest(new { code = "INVALID_ROOM_ID" });
 
-            var rid = ClimateHub.SharedKernel.Primitives.RoomId.From(guid);
-            context.Response.ContentType = "text/event-stream";
-            context.Response.Headers.CacheControl = "no-cache";
-            context.Response.Headers.Connection = "keep-alive";
-            context.Response.Headers["X-Accel-Buffering"] = "no";
-
-            using var writer = new StreamWriter(context.Response.Body) { AutoFlush = false };
-
-            void OnUpdated(object? sender, ClimateHub.Infrastructure.Events.EnvironmentUpdatedEvent evt)
+            Guid buildingId;
+            await using (var scope = context.RequestServices.CreateAsyncScope())
             {
-                if (evt.RoomId != rid) return;
-                try
-                {
-                    var sseEventType = evt.EventType switch
-                    {
-                        "environment.updated" or "environment.state.changed" => "environment.updated",
-                        _ => evt.EventType
-                    };
-                    var payloadDict = new Dictionary<string, object?>
-                    {
-                        ["type"] = evt.EventType,
-                        ["roomId"] = evt.RoomId.ToString(),
-                        ["timestamp"] = evt.Timestamp,
-                        ["correlationId"] = evt.CorrelationId,
-                        ["causationId"] = evt.CausationId,
-                        ["data"] = evt.PayloadJson is not null ? System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(evt.PayloadJson) : null
-                    };
-                    var payload = System.Text.Json.JsonSerializer.Serialize(payloadDict);
-                    writer.WriteLine($"event: {sseEventType}");
-                    writer.WriteLine($"data: {payload}");
-                    writer.WriteLine();
-                    writer.Flush();
-                }
-                catch { }
+                var room = await scope.ServiceProvider.GetRequiredService<IRoomRepository>()
+                    .GetByIdAsync(RoomId.From(id), ct);
+                if (room is null)
+                    return Results.NotFound();
+                buildingId = room.BuildingId.Value;
+                if (!await scope.ServiceProvider.GetRequiredService<IBuildingAccessGrantRepository>()
+                    .HasAccessAsync(userId, buildingId, ct))
+                    return Results.Forbid();
             }
 
-            eventBus.OnUpdate += OnUpdated;
+            return await StreamAsync(context, userId, id, buildingId, ct);
+        }).RequireAuthorization().RequireRateLimiting(RateLimitingPolicies.SsePolicy);
 
-            try
-            {
-                await writer.WriteLineAsync(": connected");
-                await writer.FlushAsync();
-
-                while (!ct.IsCancellationRequested)
-                {
-                    await Task.Delay(30000, ct);
-                    await writer.WriteLineAsync(": keepalive");
-                    await writer.FlushAsync();
-                }
-            }
-            catch (OperationCanceledException) { }
-            finally { eventBus.OnUpdate -= OnUpdated; }
-
-            return Results.Empty;
-        }).RequireBuildingAccess("roomId").RequireRateLimiting(RateLimitingPolicies.SsePolicy);
-
-        app.MapGet("/api/v1/events/all", async (
-            ClimateHub.Infrastructure.Events.EnvironmentEventBus eventBus,
-            HttpContext context,
-            CancellationToken ct) =>
+        app.MapGet("/api/v1/events/all", async Task<IResult> (HttpContext context, CancellationToken ct) =>
         {
-            context.Response.ContentType = "text/event-stream";
-            context.Response.Headers.CacheControl = "no-cache";
-            context.Response.Headers.Connection = "keep-alive";
-            context.Response.Headers["X-Accel-Buffering"] = "no";
+            if (!TryGetUserId(context, out var userId))
+                return Results.Unauthorized();
 
-            using var writer = new StreamWriter(context.Response.Body) { AutoFlush = false };
-
-            void OnUpdated(object? sender, ClimateHub.Infrastructure.Events.EnvironmentUpdatedEvent evt)
-            {
-                try
-                {
-                    var sseEventType = evt.EventType.StartsWith("need.") ? "need" :
-                        evt.EventType.StartsWith("command.") ? "command" :
-                        evt.EventType.StartsWith("environment.") ? "environment" : "event";
-                    var payloadDict = new Dictionary<string, object?>
-                    {
-                        ["type"] = evt.EventType,
-                        ["roomId"] = evt.RoomId.ToString(),
-                        ["timestamp"] = evt.Timestamp,
-                        ["correlationId"] = evt.CorrelationId,
-                        ["causationId"] = evt.CausationId,
-                        ["data"] = evt.PayloadJson is not null ? System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(evt.PayloadJson) : null
-                    };
-                    var payload = System.Text.Json.JsonSerializer.Serialize(payloadDict);
-                    writer.WriteLine($"event: {sseEventType}");
-                    writer.WriteLine($"data: {payload}");
-                    writer.WriteLine();
-                    writer.Flush();
-                }
-                catch { }
-            }
-
-            eventBus.OnUpdate += OnUpdated;
-
-            try
-            {
-                await writer.WriteLineAsync(": connected");
-                await writer.FlushAsync();
-                while (!ct.IsCancellationRequested)
-                {
-                    await Task.Delay(30000, ct);
-                    await writer.WriteLineAsync(": keepalive");
-                    await writer.FlushAsync();
-                }
-            }
-            catch (OperationCanceledException) { }
-            finally { eventBus.OnUpdate -= OnUpdated; }
-
-            return Results.Empty;
+            return await StreamAsync(context, userId, null, null, ct);
         }).RequirePermission("sse_subscribe").RequireRateLimiting(RateLimitingPolicies.SsePolicy);
     }
+
+    private static bool TryGetUserId(HttpContext context, out Guid userId)
+        => Guid.TryParse(context.User.FindFirstValue(ClaimTypes.NameIdentifier), out userId) && userId != Guid.Empty;
+
+    private static async Task<IResult> StreamAsync(HttpContext context, Guid userId, Guid? roomId,
+        Guid? buildingId, CancellationToken requestAborted)
+    {
+        var header = context.Request.Headers["Last-Event-ID"];
+        long? resumeId = null;
+        if (header.Count > 0)
+        {
+            if (header.Count != 1 || !long.TryParse(header[0], NumberStyles.None, CultureInfo.InvariantCulture, out var id))
+                return Results.BadRequest(new { code = "INVALID_LAST_EVENT_ID" });
+            resumeId = id;
+        }
+
+        var applicationStopping = context.RequestServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(requestAborted, applicationStopping);
+        var ct = lifetime.Token;
+        var response = context.Response;
+        try
+        {
+            long cursor;
+            await using (var scope = context.RequestServices.CreateAsyncScope())
+            {
+                var head = await scope.ServiceProvider.GetRequiredService<SseEventLogRepository>().GetMaxEventIdAsync(ct);
+                cursor = Math.Min(resumeId ?? head, head);
+            }
+
+            response.ContentType = "text/event-stream";
+            response.Headers.CacheControl = "no-cache, no-store";
+            response.Headers["X-Accel-Buffering"] = "no";
+            await response.WriteAsync(": connected\n\n", ct);
+            var lastWrite = Stopwatch.GetTimestamp();
+
+            while (!ct.IsCancellationRequested)
+            {
+                List<SseStreamEvent> events;
+                // Refresh grants and dispose database contexts before writing to a potentially slow client.
+                await using (var scope = context.RequestServices.CreateAsyncScope())
+                {
+                    var access = scope.ServiceProvider.GetRequiredService<IBuildingAccessGrantRepository>();
+                    var grants = await access.GetByUserIdAsync(userId, ct);
+                    if (buildingId.HasValue && !grants.Any(grant => grant.BuildingId == buildingId.Value))
+                        break;
+
+                    var buildingIds = buildingId.HasValue ? [buildingId.Value] : grants.Select(grant => grant.BuildingId).ToArray();
+                    events = await scope.ServiceProvider.GetRequiredService<SseEventLogRepository>()
+                        .GetScopedEventsAsync(buildingIds, roomId, cursor, BatchSize, ct);
+                    // Grants may change during the event query. Do not send that batch on stale grants.
+                    if (events.Count > 0)
+                    {
+                        var currentBuildings = (await access.GetByUserIdAsync(userId, ct))
+                            .Select(grant => grant.BuildingId).ToHashSet();
+                        if (buildingId.HasValue && !currentBuildings.Contains(buildingId.Value)) break;
+                        cursor = events[^1].Id;
+                        events.RemoveAll(evt => !currentBuildings.Contains(evt.BuildingId));
+                    }
+                }
+
+                foreach (var evt in events)
+                {
+                    await response.WriteAsync(FormatEvent(evt, grouped: roomId is null), ct);
+                }
+
+                if (events.Count > 0)
+                    lastWrite = Stopwatch.GetTimestamp();
+                else if (Stopwatch.GetElapsedTime(lastWrite) >= HeartbeatInterval)
+                {
+                    await response.WriteAsync(": keepalive\n\n", ct);
+                    lastWrite = Stopwatch.GetTimestamp();
+                }
+
+                if (events.Count < BatchSize)
+                    await Task.Delay(PollInterval, ct);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (IOException) when (ct.IsCancellationRequested) { }
+
+        return Results.Empty;
+    }
+
+    private static string FormatEvent(SseStreamEvent evt, bool grouped)
+    {
+        var eventName = grouped ? GetGroup(evt.EventType) : evt.EventType switch
+        {
+            "environment.updated" or "environment.state.changed" => "environment.updated",
+            // Only names safe to interpolate into the SSE frame go on the event line.
+            var type when type.Length > 0 && type.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_') => type,
+            _ => "event"
+        };
+
+        using var data = evt.Payload is null ? null : JsonDocument.Parse(evt.Payload);
+        var payload = JsonSerializer.Serialize(new
+        {
+            type = evt.EventType,
+            roomId = evt.RoomId,
+            timestamp = evt.OccurredAt,
+            correlationId = evt.CorrelationId,
+            causationId = evt.CausationId,
+            data = data?.RootElement
+        });
+        return $"id: {evt.Id.ToString(CultureInfo.InvariantCulture)}\nevent: {eventName}\ndata: {payload}\n\n";
+    }
+
+    private static string GetGroup(string type)
+        => type.StartsWith("need.", StringComparison.Ordinal) ? "need"
+            : type.StartsWith("command.", StringComparison.Ordinal) ? "command"
+            : type.StartsWith("environment.", StringComparison.Ordinal) ? "environment"
+            : "event";
 }

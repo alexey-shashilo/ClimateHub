@@ -1,30 +1,51 @@
 import { useEffect, useState } from 'react';
 import { RouterProvider } from 'react-router-dom';
-import { LoadingOverlay, Box } from '@mantine/core';
+import { Alert, LoadingOverlay, Box } from '@mantine/core';
 import { ThemeProvider } from '@shared/theme/ThemeProvider';
+import { browserSession } from '@shared/api/session';
+import { mocksEnabled } from '@shared/api/http';
+import { queryClient } from './queryClient';
 import { router } from './router';
+
+let mockStartup: Promise<unknown> | undefined;
 
 export function App() {
   const [ready, setReady] = useState(false);
+  const [startupFailed, setStartupFailed] = useState(false);
 
   useEffect(() => {
+    const unsubscribe = mocksEnabled ? undefined : browserSession.subscribe(() => {
+      const state = browserSession.getSnapshot();
+      if (state === 'signed-out' || state === 'expired') queryClient.clear();
+    });
     async function init() {
-      if (import.meta.env.VITE_ENABLE_MOCKS === 'true') {
-        const { worker } = await import('@mocks/browser');
-        await worker.start({
-          onUnhandledRequest: 'bypass',
-        });
+      try {
+        if (mocksEnabled) {
+          mockStartup ??= import('@mocks/browser').then(({ worker }) =>
+            worker.start({ onUnhandledRequest: 'bypass' }),
+          );
+          await mockStartup;
+        }
+        setReady(true);
+      } catch (error) {
+        console.error('Mock API startup failed', error);
+        setStartupFailed(true);
       }
-      setReady(true);
     }
-    init();
+    void init();
+    if (!mocksEnabled) void browserSession.restore();
+    return unsubscribe;
   }, []);
 
   if (!ready) {
     return (
       <ThemeProvider>
         <Box h="100vh">
-          <LoadingOverlay visible={true} />
+          {startupFailed ? (
+            <Alert color="red" role="alert" title="Mock API could not start">
+              Open localhost and start the frontend with npm run dev. To use a running backend, set VITE_ENABLE_MOCKS=false.
+            </Alert>
+          ) : <LoadingOverlay visible />}
         </Box>
       </ThemeProvider>
     );

@@ -130,9 +130,13 @@ public static class OpenApiBuildingEndpoints
             if (!Guid.TryParse(floorId, out var fgid) || string.IsNullOrWhiteSpace(buildingId) || !Guid.TryParse(buildingId, out var bgid))
                 return Results.Problem(statusCode: 400, detail: "buildingId query parameter required");
             var handler = ctx.RequestServices.GetRequiredService<DeleteFloorHandler>();
-            await handler.HandleAsync(new DeleteFloorCommand { BuildingId = BuildingId.From(bgid), FloorId = FloorId.From(fgid) }, ct);
-            return Results.NoContent();
-        }).RequireBuildingAccess().RequirePermission("building_configure");
+            try
+            {
+                await handler.HandleAsync(new DeleteFloorCommand { BuildingId = BuildingId.From(bgid), FloorId = FloorId.From(fgid) }, ct);
+                return Results.NoContent();
+            }
+            catch (KeyNotFoundException) { return Results.NotFound(); }
+        }).RequireFloorAccess().RequirePermission("building_configure");
     }
 
     public static void MapOpenApiRoomEndpoints(this WebApplication app)

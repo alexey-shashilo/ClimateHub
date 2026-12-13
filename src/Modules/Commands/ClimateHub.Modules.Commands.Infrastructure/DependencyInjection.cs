@@ -11,7 +11,8 @@ namespace ClimateHub.Modules.Commands.Infrastructure;
 
 public static class DependencyInjection
 {
-    public static IServiceCollection AddCommandsModule(this IServiceCollection services, string connectionString)
+    public static IServiceCollection AddCommandsModule(this IServiceCollection services, string connectionString,
+        bool runWorkers = true)
     {
         services.AddDbContext<CommandsDbContext>((sp, options) =>
             options.UseNpgsql(connectionString, npgsql =>
@@ -24,13 +25,18 @@ public static class DependencyInjection
         services.AddScoped<IDeviceCapabilityStateRepository, DeviceCapabilityStateRepository>();
         services.AddScoped<CapabilityService>();
         services.AddScoped<CreateCommandHandler>();
-        services.AddScoped<ICommandsModule, CommandsModuleService>();
+        services.AddScoped<CommandsModuleService>();
+        services.AddScoped<ICommandsModule>(sp => sp.GetRequiredService<CommandsModuleService>());
         services.AddScoped<CancelCommandHandler>();
         services.AddOptions<CommandTimeoutOptions>()
             .BindConfiguration(CommandTimeoutOptions.SectionName)
             .ValidateDataAnnotations();
-        services.AddHostedService<CommandOutboxWorker>();
-        services.AddHostedService<CommandTimeoutWorker>();
+        if (runWorkers)
+        {
+            services.AddSingleton<CommandOutboxWorker>();
+            services.AddHostedService(sp => sp.GetRequiredService<CommandOutboxWorker>());
+            services.AddHostedService<CommandTimeoutWorker>();
+        }
 
         return services;
     }

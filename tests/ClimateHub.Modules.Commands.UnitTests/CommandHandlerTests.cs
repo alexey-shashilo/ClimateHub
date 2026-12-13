@@ -10,6 +10,20 @@ namespace ClimateHub.Modules.Commands.UnitTests;
 
 public class CreateCommandHandlerTests
 {
+    [Theory]
+    [InlineData("control.heat-recovery-bypass", "positionPct")]
+    [InlineData("control.heater-output", "outputPct")]
+    public void HvacCommand_RequiresPercentageInRange(string capability, string parameter)
+    {
+        var definition = Assert.IsType<CapabilityCommandDefinition>(CapabilityRegistry.Get(capability));
+        Assert.True(definition.ValidateParameters("set", $$"""{"{{parameter}}":0}""", out _));
+        Assert.True(definition.ValidateParameters("set", $$"""{"{{parameter}}":100}""", out _));
+        Assert.False(definition.ValidateParameters("set", $$"""{"{{parameter}}":101}""", out _));
+        Assert.False(definition.ValidateParameters("set", $$"""{"{{parameter}}":-1}""", out _));
+        Assert.False(definition.ValidateParameters("set", $$"""{"{{parameter}}":"50"}""", out _));
+        Assert.False(definition.ValidateParameters("set", "{}", out _));
+    }
+
     private readonly BuildingId _buildingId = BuildingId.From(Guid.NewGuid());
     private readonly DeviceId _deviceId = DeviceId.From(Guid.NewGuid());
     private readonly RoomId _roomId = RoomId.From(Guid.NewGuid());

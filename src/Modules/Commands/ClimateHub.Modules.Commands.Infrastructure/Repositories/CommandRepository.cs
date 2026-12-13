@@ -2,6 +2,9 @@ using ClimateHub.Modules.Commands.Domain;
 using ClimateHub.Modules.Commands.Domain.Repositories;
 using ClimateHub.SharedKernel.Primitives;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.DependencyInjection;
+using System.Data.Common;
 
 namespace ClimateHub.Modules.Commands.Infrastructure.Repositories;
 
@@ -27,13 +30,13 @@ public class CommandRepository(CommandsDbContext context) : ICommandRepository
 
     public async Task<IReadOnlyCollection<Command>> GetStaleAsync(DateTimeOffset olderThan, CancellationToken ct = default)
         => await context.Commands
-            .Where(c => (c.Status == CommandStatus.Published || c.Status == CommandStatus.Acknowledged || c.Status == CommandStatus.Executing)
-                && c.CreatedAt <= olderThan)
+            .Where(c => (c.Status == CommandStatus.Published || c.Status == CommandStatus.Acknowledged || c.Status == CommandStatus.Executing || c.Status == CommandStatus.CancellationRequested)
+                && (c.PublishedAt ?? c.CreatedAt) <= olderThan)
             .ToListAsync(ct);
 
     public async Task<IReadOnlyCollection<Command>> GetStuckQueuedAsync(DateTimeOffset olderThan, CancellationToken ct = default)
         => await context.Commands
-            .Where(c => c.Status == CommandStatus.Queued && c.CreatedAt <= olderThan)
+            .Where(c => c.Status == CommandStatus.Queued && (c.QueuedAt ?? c.CreatedAt) <= olderThan)
             .ToListAsync(ct);
 
     public async Task AddAsync(Command command, CancellationToken ct = default)
@@ -43,50 +46,107 @@ public class CommandRepository(CommandsDbContext context) : ICommandRepository
     { context.Commands.Update(command); await context.SaveChangesAsync(ct); }
 }
 
-public class CommandOutboxRepository(CommandsDbContext context) : ICommandOutboxRepository
+public interface ICommandDispatchPolicy
+{
+    Task<bool> AllowsAsync(Command command, DbTransaction transaction, CancellationToken ct);
+}
+
+public class CommandOutboxRepository(CommandsDbContext context, IServiceProvider? services = null) : ICommandOutboxRepository
 {
     public async Task AddAsync(CommandOutbox item, CancellationToken ct = default)
     { await context.Outbox.AddAsync(item, ct); await context.SaveChangesAsync(ct); }
 
     public async Task<IReadOnlyCollection<CommandOutbox>> GetPendingAsync(int batchSize, CancellationToken ct = default)
-        => await context.Outbox.Where(o => o.Status == "Pending" || (o.Status == "Retrying" && o.AvailableAt <= DateTimeOffset.UtcNow))
+        => await context.Outbox.AsNoTracking().Where(o => (o.Status == "Pending" || o.Status == "Retrying") && o.AvailableAt <= DateTimeOffset.UtcNow)
             .OrderBy(o => o.CreatedAt).Take(batchSize).ToListAsync(ct);
 
     public async Task<bool> TryAcquireAsync(long id, CancellationToken ct = default)
     {
-        var item = await context.Outbox.FindAsync([id, ct], ct);
-        if (item is null || item.Status == "Published") return false;
-        item.Status = "Processing";
-        item.ProcessingStartedAt = DateTimeOffset.UtcNow;
-        await context.SaveChangesAsync(ct);
+        var now = DateTimeOffset.UtcNow;
+        await using var tx = await context.Database.BeginTransactionAsync(ct);
+        var acquired = await context.Outbox
+            .Where(o => o.Id == id && (o.Status == "Pending" || o.Status == "Retrying") && o.AvailableAt <= now)
+            .ExecuteUpdateAsync(s => s.SetProperty(o => o.Status, "Processing")
+                .SetProperty(o => o.ProcessingStartedAt, now), ct);
+        if (acquired == 0) return false;
+
+        var item = await context.Outbox.AsNoTracking().SingleAsync(o => o.Id == id, ct);
+        var command = context.Commands.Where(c => c.Id == item.CommandId && (c.ExpiresAt == null || c.ExpiresAt > now));
+        bool canPublish;
+        if (item.Topic.EndsWith("/cancel", StringComparison.Ordinal))
+        {
+            canPublish = await command.AnyAsync(c => c.Status == CommandStatus.CancellationRequested, ct);
+        }
+        else
+        {
+            var candidate = await command.AsNoTracking().SingleOrDefaultAsync(ct);
+            var policy = services?.GetService<ICommandDispatchPolicy>();
+            if (candidate is { Status: CommandStatus.Queued or CommandStatus.Published } && policy is not null
+                && !await policy.AllowsAsync(candidate, tx.GetDbTransaction(), ct))
+            {
+                const string reason = "ROOM_CONTROL_MODE_CHANGED";
+                if (candidate.Status == CommandStatus.Queued)
+                {
+                    var version = candidate.Version;
+                    candidate.Cancel(reason);
+                    var cancelled = await command.Where(c => c.Status == CommandStatus.Queued && c.Version == version)
+                        .ExecuteUpdateAsync(s => s.SetProperty(c => c.Status, candidate.Status)
+                            .SetProperty(c => c.CompletedAt, candidate.CompletedAt)
+                            .SetProperty(c => c.CancelledAt, candidate.CancelledAt)
+                            .SetProperty(c => c.LastErrorCode, reason)
+                            .SetProperty(c => c.Version, candidate.Version), ct);
+                    if (cancelled > 0) await CommandTerminalEvents.EnqueueAsync(services!, tx, candidate, ct);
+                }
+                // A previous attempt may already be on the device. Suppress retries but keep accepting its result.
+                await MarkFailedAsync(id, reason, ct);
+                await tx.CommitAsync(ct);
+                return false;
+            }
+
+            // Commit the dispatch transition before publishing: the device can respond before PUBACK.
+            var transitioned = await command.Where(c => c.Status == CommandStatus.Queued)
+                .ExecuteUpdateAsync(s => s.SetProperty(c => c.Status, CommandStatus.Published)
+                    .SetProperty(c => c.PublishedAt, now)
+                    .SetProperty(c => c.CurrentAttemptNumber, c => c.CurrentAttemptNumber + 1)
+                    .SetProperty(c => c.Version, c => c.Version + 1), ct);
+            canPublish = transitioned > 0 || await command.AnyAsync(c => c.Status == CommandStatus.Published, ct);
+        }
+
+        if (!canPublish) await MarkFailedAsync(id, "COMMAND_NOT_DISPATCHABLE", ct);
+        await tx.CommitAsync(ct);
+        if (!canPublish) return false;
         return true;
     }
 
     public async Task MarkPublishedAsync(long id, CancellationToken ct = default)
     {
-        var item = await context.Outbox.FindAsync([id, ct], ct);
-        if (item is not null) { item.Status = "Published"; item.PublishedAt = DateTimeOffset.UtcNow; await context.SaveChangesAsync(ct); }
+        await Processing(id).ExecuteUpdateAsync(s => s.SetProperty(o => o.Status, "Published")
+            .SetProperty(o => o.PublishedAt, DateTimeOffset.UtcNow), ct);
     }
 
     public async Task MarkFailedAsync(long id, string errorCode, CancellationToken ct = default)
     {
-        var item = await context.Outbox.FindAsync([id, ct], ct);
-        if (item is not null) { item.Status = "Failed"; item.LastFailureCode = errorCode; item.LastFailureAt = DateTimeOffset.UtcNow; await context.SaveChangesAsync(ct); }
+        await Processing(id).ExecuteUpdateAsync(s => s.SetProperty(o => o.Status, "Failed")
+            .SetProperty(o => o.LastFailureCode, errorCode).SetProperty(o => o.LastFailureAt, DateTimeOffset.UtcNow), ct);
     }
 
     public async Task MarkRetryableAsync(long id, string errorCode, TimeSpan delay, CancellationToken ct = default)
     {
-        var item = await context.Outbox.FindAsync([id, ct], ct);
-        if (item is not null) { item.Status = "Retrying"; item.AttemptCount++; item.AvailableAt = DateTimeOffset.UtcNow.Add(delay); item.LastFailureCode = errorCode; await context.SaveChangesAsync(ct); }
+        var now = DateTimeOffset.UtcNow;
+        await Processing(id).ExecuteUpdateAsync(s => s.SetProperty(o => o.Status, "Retrying")
+            .SetProperty(o => o.AttemptCount, o => o.AttemptCount + 1).SetProperty(o => o.AvailableAt, now.Add(delay))
+            .SetProperty(o => o.LastFailureCode, errorCode).SetProperty(o => o.LastFailureAt, now), ct);
     }
 
     public async Task RecoverStuckAsync(TimeSpan timeout, CancellationToken ct = default)
     {
         var cutoff = DateTimeOffset.UtcNow.Subtract(timeout);
-        var stuck = await context.Outbox.Where(o => o.Status == "Processing" && o.ProcessingStartedAt <= cutoff).ToListAsync(ct);
-        foreach (var s in stuck) { s.Status = "Pending"; s.AttemptCount++; }
-        if (stuck.Count > 0) await context.SaveChangesAsync(ct);
+        await context.Outbox.Where(o => o.Status == "Processing" && o.ProcessingStartedAt <= cutoff)
+            .ExecuteUpdateAsync(s => s.SetProperty(o => o.Status, "Pending")
+                .SetProperty(o => o.AttemptCount, o => o.AttemptCount + 1), ct);
     }
+
+    private IQueryable<CommandOutbox> Processing(long id) => context.Outbox.Where(o => o.Id == id && o.Status == "Processing");
 }
 
 public class CommandInboxRepository(CommandsDbContext context) : ICommandInboxRepository
@@ -97,7 +157,7 @@ public class CommandInboxRepository(CommandsDbContext context) : ICommandInboxRe
     public async Task MarkProcessedAsync(string source, string messageId, CommandId commandId, string messageType, CancellationToken ct = default)
     {
         context.Inbox.Add(new CommandInboxMessage { Source = source, MessageId = messageId, CommandId = commandId, MessageType = messageType, ReceivedAt = DateTimeOffset.UtcNow, Status = "Processed", ProcessedAt = DateTimeOffset.UtcNow });
-        try { await context.SaveChangesAsync(ct); } catch (DbUpdateException) { }
+        await context.SaveChangesAsync(ct);
     }
 }
 

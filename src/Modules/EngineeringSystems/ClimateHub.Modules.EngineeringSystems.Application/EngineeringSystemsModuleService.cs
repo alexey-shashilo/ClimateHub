@@ -50,7 +50,7 @@ public class EngineeringSystemsModuleService : IEngineeringSystemsModule
         EngineeringCapabilityRequestDto request,
         CancellationToken cancellationToken = default)
     {
-        var routing = await _router.RouteAsync(request.RoomId, request.CapabilityCode, cancellationToken);
+        var routing = await _router.RouteAsync(request.BuildingId, request.RoomId, request.CapabilityCode, cancellationToken);
         if (!routing.IsSuccess)
             return new CapabilityPlanResultDto(null, false, routing.FailureCode, routing.FailureReason);
 
@@ -75,7 +75,7 @@ public class EngineeringSystemsModuleService : IEngineeringSystemsModule
 
         return new CommandPlanStatusDto(
             commandPlanId, plan.Status.ToString(),
-            plan.FailureCode, plan.CreatedAt, plan.CompletedAt);
+            plan.FailureCode, plan.CreatedAt, plan.CompletedAt, plan.HasConfirmedDeviceFailure());
     }
 
     public async Task<CancelCommandPlanResultDto> CancelCommandPlanAsync(
@@ -85,31 +85,19 @@ public class EngineeringSystemsModuleService : IEngineeringSystemsModule
         if (plan is null)
             return new CancelCommandPlanResultDto(false, EngineeringErrors.CommandPlanNotFound);
 
-        if (plan.Status is CommandPlanStatus.Succeeded or CommandPlanStatus.Failed
-            or CommandPlanStatus.Cancelled or CommandPlanStatus.Expired)
+        if (plan.IsTerminal)
             return new CancelCommandPlanResultDto(false, EngineeringErrors.CommandPlanAlreadyTerminal);
 
         plan.Cancel();
-        await _planRepo.UpdateAsync(plan, cancellationToken);
         await _resourceManager.ReleaseAsync(plan, cancellationToken);
         return new CancelCommandPlanResultDto(true, null);
     }
 
-    public async Task NotifyCommandTerminalAsync(Guid commandId, Guid deviceId, string commandStatus,
+    public async Task NotifyCommandTerminalAsync(Guid commandId, string commandStatus,
         CancellationToken cancellationToken = default)
     {
-        // Find the active CommandPlan owning a step that targeted this device, then advance that
-        // step. The executor advances the aggregate and releases reserved resources when the
-        // plan completes — so a succeeded physical command frees the airflow reservation.
-        var active = await _planRepo.GetActiveAsync(cancellationToken);
-        foreach (var plan in active)
-        {
-            var step = plan.Steps.FirstOrDefault(s => s.DeviceId == deviceId);
-            if (step is null) continue;
-
-            await _commandPlanExecutor.HandleCommandTerminalEventAsync(
-                plan, step.Id, commandStatus, cancellationToken);
-            return;
-        }
+        var plan = await _planRepo.GetByCommandIdAsync(commandId, cancellationToken);
+        if (plan is null) return;
+        await _commandPlanExecutor.HandleCommandTerminalEventAsync(plan, commandId, commandStatus, cancellationToken);
     }
 }

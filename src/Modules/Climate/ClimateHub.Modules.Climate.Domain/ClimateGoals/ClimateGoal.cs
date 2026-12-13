@@ -127,6 +127,15 @@ public class ClimateGoal : Entity<ClimateGoalId>, IAggregateRoot
         UpdatedAt = DateTimeOffset.UtcNow; Version++;
     }
 
+    public void UpdatePreferredTargets(double temperature, double humidity, double co2, double illuminance)
+    {
+        TargetTemperature = temperature;
+        TargetHumidity = humidity;
+        TargetCo2 = co2;
+        TargetIlluminance = illuminance;
+        UpdatedAt = DateTimeOffset.UtcNow; Version++;
+    }
+
     public void SetProfile(StrategyProfile profile)
     {
         ActiveProfile = profile; UpdatedAt = DateTimeOffset.UtcNow; Version++;
@@ -164,6 +173,7 @@ public class ClimateGoal : Entity<ClimateGoalId>, IAggregateRoot
     {
         Transition(GoalStatus.Blocked);
         BlockedAt = DateTimeOffset.UtcNow;
+        ActiveClimatePlanId = null;
     }
 
     public void Fail()
@@ -180,7 +190,7 @@ public class ClimateGoal : Entity<ClimateGoalId>, IAggregateRoot
 
     public void Reactivate()
     {
-        if (Status == GoalStatus.Disabled || Status == GoalStatus.Satisfied || Status == GoalStatus.Failed)
+        if (Status is GoalStatus.Disabled or GoalStatus.Satisfied or GoalStatus.Failed or GoalStatus.Blocked)
         {
             Status = GoalStatus.Active;
             SatisfiedAt = null; FailedAt = null; BlockedAt = null;

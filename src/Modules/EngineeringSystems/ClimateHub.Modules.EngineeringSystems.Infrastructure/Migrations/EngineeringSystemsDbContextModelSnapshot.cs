@@ -92,6 +92,9 @@ namespace ClimateHub.Modules.EngineeringSystems.Infrastructure.Migrations
                     b.Property<Guid?>("ResourceAllocationId")
                         .HasColumnType("uuid");
 
+                    b.Property<DateTimeOffset?>("ResourcesReleasedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<Guid?>("RoomId")
                         .HasColumnType("uuid");
 
@@ -115,6 +118,7 @@ namespace ClimateHub.Modules.EngineeringSystems.Infrastructure.Migrations
                         .HasColumnType("character varying(20)");
 
                     b.Property<long>("Version")
+                        .IsConcurrencyToken()
                         .HasColumnType("bigint");
 
                     b.HasKey("Id");
@@ -135,13 +139,15 @@ namespace ClimateHub.Modules.EngineeringSystems.Infrastructure.Migrations
             modelBuilder.Entity("ClimateHub.Modules.EngineeringSystems.Domain.CommandPlanStep", b =>
                 {
                     b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
                     b.Property<string>("CapabilityCode")
                         .IsRequired()
                         .HasMaxLength(100)
                         .HasColumnType("character varying(100)");
+
+                    b.Property<Guid?>("CommandId")
+                        .HasColumnType("uuid");
 
                     b.Property<Guid>("CommandPlanId")
                         .HasColumnType("uuid");
@@ -192,6 +198,9 @@ namespace ClimateHub.Modules.EngineeringSystems.Infrastructure.Migrations
                         .HasColumnType("character varying(20)");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("CommandId")
+                        .IsUnique();
 
                     b.HasIndex("CommandPlanId");
 
@@ -572,7 +581,6 @@ namespace ClimateHub.Modules.EngineeringSystems.Infrastructure.Migrations
             modelBuilder.Entity("ClimateHub.Modules.EngineeringSystems.Domain.ResourceAllocation", b =>
                 {
                     b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
                     b.Property<DateTimeOffset>("AllocatedAt")
@@ -1415,7 +1423,7 @@ namespace ClimateHub.Modules.EngineeringSystems.Infrastructure.Migrations
             modelBuilder.Entity("ClimateHub.Modules.EngineeringSystems.Domain.CommandPlanStep", b =>
                 {
                     b.HasOne("ClimateHub.Modules.EngineeringSystems.Domain.CommandPlan", null)
-                        .WithMany()
+                        .WithMany("Steps")
                         .HasForeignKey("CommandPlanId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
@@ -1605,7 +1613,7 @@ namespace ClimateHub.Modules.EngineeringSystems.Infrastructure.Migrations
             modelBuilder.Entity("ClimateHub.Modules.EngineeringSystems.Domain.ResourceAllocation", b =>
                 {
                     b.HasOne("ClimateHub.Modules.EngineeringSystems.Domain.CommandPlan", null)
-                        .WithMany()
+                        .WithMany("ResourceAllocations")
                         .HasForeignKey("CommandPlanId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
@@ -1640,6 +1648,12 @@ namespace ClimateHub.Modules.EngineeringSystems.Infrastructure.Migrations
                         .HasForeignKey("ZoneId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("ClimateHub.Modules.EngineeringSystems.Domain.CommandPlan", b =>
+                {
+                    b.Navigation("ResourceAllocations");
+                    b.Navigation("Steps");
                 });
 
             modelBuilder.Entity("ClimateHub.Modules.EngineeringSystems.Domain.SystemZone", b =>

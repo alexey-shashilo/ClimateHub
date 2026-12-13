@@ -1,5 +1,6 @@
 using System.Text.Json;
 using ClimateHub.Infrastructure.InternalEvents;
+using ClimateHub.Modules.EngineeringSystems.Contracts;
 using ClimateHub.Modules.Needs.Infrastructure;
 using ClimateHub.SharedKernel.Primitives;
 using Microsoft.Extensions.DependencyInjection;
@@ -10,7 +11,7 @@ namespace ClimateHub.Api;
 
 /// <summary>
 /// Registers internal event dispatch subscriptions for the in-process aggregate engines
-/// (Need evaluation and Climate planning). Subscribers are resolved lazily per event scope
+/// (Need evaluation, Climate planning and EngineeringSystems). Subscribers are resolved lazily per event scope
 /// so scoped repositories remain valid. Events are delivered through the persistent
 /// internal-event outbox so producers (e.g. Device Gateway) and consumers (API) may run
 /// in separate processes.
@@ -46,11 +47,18 @@ public class InternalEventSubscriptionRegistrar : IHostedService
 
         dispatcher.Subscribe("command.terminal", async (envelope, ct) =>
         {
-            using var scope = _scopeFactory.CreateScope();
-            var handler = scope.ServiceProvider.GetRequiredService<CommandTerminalEventHandlers>();
             var terminal = ParseCommandTerminal(envelope);
-            if (terminal is null) return;
+            if (terminal is null)
+            {
+                _logger.LogWarning("Invalid command.terminal payload for internal event {EventId}", envelope.EventId);
+                return;
+            }
 
+            using var scope = _scopeFactory.CreateScope();
+            var engineering = scope.ServiceProvider.GetRequiredService<IEngineeringSystemsModule>();
+            await engineering.NotifyCommandTerminalAsync(terminal.CommandId, terminal.Status, ct);
+
+            var handler = scope.ServiceProvider.GetRequiredService<CommandTerminalEventHandlers>();
             await handler.HandleCommandTerminalEventAsync(
                 ClimateHub.Modules.Commands.Domain.CommandId.From(terminal.CommandId),
                 terminal.Status,
@@ -142,21 +150,19 @@ public class InternalEventSubscriptionRegistrar : IHostedService
             using var doc = JsonDocument.Parse(envelope.Payload);
             var root = doc.RootElement;
 
-            if (!root.TryGetProperty("commandId", out var cmdEl)
-                || !Guid.TryParse(cmdEl.GetString(), out var cmdGuid))
+            if (root.ValueKind != JsonValueKind.Object
+                || !Guid.TryParse(ReadString(root, "command_id", "commandId"), out var cmdGuid)
+                || cmdGuid == Guid.Empty)
                 return null;
 
-            var status = root.TryGetProperty("status", out var st)
-                ? st.GetString() : null;
-            if (string.IsNullOrWhiteSpace(status))
+            var status = ReadString(root, "status");
+            if (status is not ("Succeeded" or "Failed" or "Cancelled" or "TimedOut"
+                or "Rejected" or "Expired" or "Superseded"))
                 return null;
 
-            string? needId = null;
-            if (root.TryGetProperty("needId", out var n) && n.ValueKind == JsonValueKind.String)
-                needId = n.GetString();
-
-            Guid? buildingId = null;
-            if (root.TryGetProperty("buildingId", out var b) && Guid.TryParse(b.GetString(), out var bg))
+            var needId = ReadString(root, "need_id", "needId");
+            var buildingId = envelope.BuildingId;
+            if (buildingId is null && Guid.TryParse(ReadString(root, "building_id", "buildingId"), out var bg))
                 buildingId = bg;
 
             return new CommandTerminalEvent(
@@ -166,6 +172,15 @@ public class InternalEventSubscriptionRegistrar : IHostedService
         {
             return null;
         }
+    }
+
+    private static string? ReadString(JsonElement root, string name, string? legacyName = null)
+    {
+        if (root.TryGetProperty(name, out var value))
+            return value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+        return legacyName is not null && root.TryGetProperty(legacyName, out value)
+            && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
     }
 }
 

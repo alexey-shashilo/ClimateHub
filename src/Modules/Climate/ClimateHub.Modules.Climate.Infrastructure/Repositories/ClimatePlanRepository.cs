@@ -43,6 +43,7 @@ public class ClimatePlanRepository : IClimatePlanRepository
         var cutoff = DateTimeOffset.UtcNow.Subtract(maxEffectWait);
         return await _db.ClimatePlans
             .Include(p => p.SubPlans)
+            .Include(p => p.ResourceReservations)
             .Where(p => p.Status == ClimatePlanStatus.WaitingForEffect && p.WaitingForEffectAt != null && p.WaitingForEffectAt < cutoff)
             .ToListAsync(ct);
     }
@@ -50,6 +51,7 @@ public class ClimatePlanRepository : IClimatePlanRepository
     public async Task<IReadOnlyCollection<ClimatePlan>> GetActivePlansAsync(CancellationToken ct = default) =>
         await _db.ClimatePlans
             .Include(p => p.SubPlans)
+            .Include(p => p.ResourceReservations)
             .Where(p => p.Status == ClimatePlanStatus.Planning || p.Status == ClimatePlanStatus.Planned
                 || p.Status == ClimatePlanStatus.ReservingResources || p.Status == ClimatePlanStatus.Ready
                 || p.Status == ClimatePlanStatus.Executing || p.Status == ClimatePlanStatus.WaitingForEffect)

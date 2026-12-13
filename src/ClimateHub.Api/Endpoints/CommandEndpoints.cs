@@ -1,5 +1,6 @@
 using ClimateHub.Api.Authorization;
 using ClimateHub.Modules.Commands.Application;
+using ClimateHub.Modules.Commands.Infrastructure;
 
 namespace ClimateHub.Api.Endpoints;
 
@@ -13,10 +14,10 @@ public static class CommandEndpoints
         {
             var body = await ctx.Request.ReadFromJsonAsync<CreateCommandRequest>(cancellationToken: ct);
             if (body is null) return Results.Problem(statusCode: 400, detail: "Invalid body");
-            var handler = ctx.RequestServices.GetRequiredService<ClimateHub.Modules.Commands.Application.CreateCommandHandler>();
+            var commands = ctx.RequestServices.GetRequiredService<CommandsModuleService>();
             try
             {
-                var cmd = await handler.HandleAsync(body, ct);
+                var cmd = await commands.CreateCommandAsync(body, ct);
                 return Results.Created($"/api/v1/commands/{cmd.Id}", new
                 {
                     commandId = cmd.Id.ToString(),
@@ -66,10 +67,10 @@ public static class CommandEndpoints
         g.MapPost("/{commandId}/cancel", async (string commandId, HttpContext ctx, CancellationToken ct) =>
         {
             if (!Guid.TryParse(commandId, out var guid)) return Results.Problem(statusCode: 400, detail: "COMMAND_NOT_FOUND");
-            var handler = ctx.RequestServices.GetRequiredService<ClimateHub.Modules.Commands.Application.CancelCommandHandler>();
+            var commands = ctx.RequestServices.GetRequiredService<CommandsModuleService>();
             try
             {
-                var cmd = await handler.HandleAsync(ClimateHub.Modules.Commands.Domain.CommandId.From(guid), ct);
+                var cmd = await commands.CancelCommandAsync(ClimateHub.Modules.Commands.Domain.CommandId.From(guid), ct);
                 return Results.Ok(new { commandId = cmd.Id.ToString(), status = cmd.Status.ToString() });
             }
             catch (KeyNotFoundException ex) { return Results.Problem(statusCode: 404, detail: ex.Message); }

@@ -5,6 +5,7 @@ using ClimateHub.Modules.Climate.Application.Prioritization;
 using ClimateHub.Modules.Climate.Contracts;
 using ClimateHub.Modules.Climate.Domain.ClimateGoals;
 using ClimateHub.Modules.Climate.Domain.ClimatePlans;
+using ClimateHub.Modules.EngineeringSystems.Contracts;
 using ClimateHub.SharedKernel.Primitives;
 
 namespace ClimateHub.Modules.Climate.Application;
@@ -15,17 +16,20 @@ public class ClimateModuleService : IClimateModule
     private readonly GoalPlanner _goalPlanner;
     private readonly PriorityEngine _priorityEngine;
     private readonly ConflictResolver _conflictResolver;
+    private readonly IEngineeringSystemsModule _engineering;
 
     public ClimateModuleService(
         ClimatePlanner climatePlanner,
         GoalPlanner goalPlanner,
         PriorityEngine priorityEngine,
-        ConflictResolver conflictResolver)
+        ConflictResolver conflictResolver,
+        IEngineeringSystemsModule engineering)
     {
         _climatePlanner = climatePlanner;
         _goalPlanner = goalPlanner;
         _priorityEngine = priorityEngine;
         _conflictResolver = conflictResolver;
+        _engineering = engineering;
     }
 
     public async Task<ClimatePlanResultDtoFull> PlanRoomAsync(RoomId roomId,
@@ -42,13 +46,21 @@ public class ClimateModuleService : IClimateModule
     /// execution entry point used both by Automatic Needs and the closed-loop E2E).
     /// </summary>
     public async Task<ClimatePlanResultDtoFull> PlanRoomAndExecuteAsync(RoomId roomId,
-        string needId, string profile = "Comfort", CancellationToken ct = default)
+        string needId, string profile = "Comfort", CancellationToken ct = default,
+        ClimateNeedExecutionScope? scope = null)
     {
         var parsedProfile = Enum.TryParse<StrategyProfile>(profile, true, out var p)
             ? p : StrategyProfile.Comfort;
-        var result = await _climatePlanner.CreatePersistAndExecuteAsync(roomId, needId, parsedProfile, ct);
-        return MapToDto(result);
+        var result = await _climatePlanner.CreatePersistAndExecuteAsync(roomId, needId, parsedProfile, ct, scope);
+        return result.Plan.CorrelationId == needId ? MapToDto(result) : new(null, null);
     }
+
+    public Task<bool> IsPlanSafeToRetryAsync(RoomId roomId, string needId, string planId,
+        CancellationToken ct = default) => _climatePlanner.IsPlanSafeToRetryAsync(roomId, needId, planId, ct);
+
+    public Task<ClimateNeedPlanStatus?> GetNeedPlanStatusAsync(RoomId roomId, string needId, string planId,
+        string capabilityCode, CancellationToken ct = default) =>
+        _climatePlanner.GetNeedPlanStatusAsync(roomId, needId, planId, capabilityCode, _engineering, ct);
 
     public async Task<ClimateGoalDto> GetGoalForRoomAsync(RoomId roomId,
         CancellationToken ct = default)

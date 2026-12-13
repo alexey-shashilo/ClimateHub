@@ -396,6 +396,7 @@ public class EngineeringResource
     public void Reserve(double amount) { Reserved += amount; Available = Maximum - Reserved - Used; Version++; }
     public void Allocate(double amount) { Used += amount; Reserved -= amount; Available = Maximum - Reserved - Used; Version++; }
     public void Release(double amount) { Used = Math.Max(0, Used - amount); Available = Maximum - Reserved - Used; Version++; }
+    public void ReleaseReservation(double amount) { Reserved = Math.Max(0, Reserved - amount); Available = Maximum - Reserved - Used; Version++; }
     public void SetCurrentAllocation(EngineeringResourceAllocation? allocation) { CurrentAllocation = allocation; Version++; }
 }
 

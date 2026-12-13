@@ -3,11 +3,18 @@
 # Device ID is extracted from topic at position 3 (climate-hub/v1/{buildingId}/{deviceId}/...)
 # ACL enforces that device can only access its own namespace
 
-# Device Gateway — can subscribe to telemetry from any device, publish commands
+# Device Gateway: receives telemetry and command outcomes.
 user climate-hub-gateway
 topic read climate-hub/v1/+/+/telemetry/+
 topic read climate-hub/v1/+/+/event/+
 topic read climate-hub/v1/+/+/status/+
+topic read climate-hub/v1/+/+/command/ack
+topic read climate-hub/v1/+/+/command/progress
+topic read climate-hub/v1/+/+/command/result
+topic read climate-hub/v1/+/+/command/error
+
+# API outbox publishes device commands.
+user climate-hub-api
 topic write climate-hub/v1/+/+/command/execute
 topic write climate-hub/v1/+/+/command/cancel
 
@@ -16,9 +23,11 @@ topic write climate-hub/v1/+/+/command/cancel
 user climate-hub-healthcheck
 topic read $SYS/broker/uptime
 
-# Per-device credentials — device ID is used as MQTT username
-# Each device can only write to its own telemetry path
-# Pattern: climate-hub/v1/{buildingId}/{deviceId}/telemetry/#
-# The device's username is the deviceId; ACL checks topic matches username
-user climate-hub-simulator
-topic write climate-hub/v1/+/climate-hub-simulator/telemetry/+
+# Device logins use the device UUID as username and are restricted to that topic segment.
+pattern write climate-hub/v1/+/%u/telemetry/environment
+pattern read climate-hub/v1/+/%u/command/execute
+pattern read climate-hub/v1/+/%u/command/cancel
+pattern write climate-hub/v1/+/%u/command/ack
+pattern write climate-hub/v1/+/%u/command/progress
+pattern write climate-hub/v1/+/%u/command/result
+pattern write climate-hub/v1/+/%u/command/error

@@ -46,13 +46,7 @@ public static class DependencyInjection
         services.AddScoped<ClimateDependencyGraphValidator>();
         services.AddScoped<ClimatePlanEffectEvaluator>();
 
-        services.Configure<ClimateEventConsumerOptions>(options =>
-        {
-            options.Enabled = true;
-            options.BatchSize = 50;
-            options.PollingIntervalMs = 1000;
-        });
-        services.AddHostedService<ClimateEventConsumerWorker>();
+        // The shared outbox worker dispatches Climate events and projects SSE before marking them processed.
 
         services.Configure<ClimateReconciliationOptions>(options =>
         {

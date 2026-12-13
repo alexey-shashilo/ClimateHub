@@ -10,6 +10,7 @@ using ClimateHub.Modules.IAM.Infrastructure;
 using ClimateHub.Modules.Needs.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 
 namespace ClimateHub.Migrator;
 
@@ -87,10 +88,66 @@ public static class MigrationRunner
     /// </summary>
     public static async Task ApplyAllAsync(string connectionString, CancellationToken ct = default)
     {
+        await CheckPreflightAsync(connectionString, allowMissingDatabase: true, ct);
         using var provider = BuildServices(connectionString).BuildServiceProvider();
         foreach (var ctx in AllContexts(provider))
         {
             await ctx.Database.MigrateAsync(ct);
         }
+    }
+
+    public static Task CheckPreflightAsync(string connectionString, CancellationToken ct = default) =>
+        CheckPreflightAsync(connectionString, allowMissingDatabase: false, ct);
+
+    private static async Task CheckPreflightAsync(string connectionString, bool allowMissingDatabase, CancellationToken ct)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        try
+        {
+            await connection.OpenAsync(ct);
+        }
+        catch (PostgresException ex) when (allowMissingDatabase && ex.SqlState == PostgresErrorCodes.InvalidCatalogName)
+        {
+            // EF can create a missing database during bootstrap.
+            return;
+        }
+
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT to_regclass('climate.climate_goals') IS NOT NULL";
+        if (await command.ExecuteScalarAsync(ct) is true)
+        {
+            command.CommandText = """
+                SELECT count(*) FROM (
+                    SELECT "RoomId" FROM climate.climate_goals GROUP BY "RoomId" HAVING count(*) > 1
+                ) AS duplicate_rooms
+                """;
+            if (await command.ExecuteScalarAsync(ct) is long count && count > 0)
+                throw new InvalidOperationException(
+                    $"Migration preflight found duplicate climate goals for {count} room(s). " +
+                    "Review duplicates in climate.climate_goals grouped by RoomId before running migrations. No rows were changed.");
+        }
+
+        command.CommandText = "SELECT to_regclass('engineering.command_plans') IS NOT NULL";
+        if (await command.ExecuteScalarAsync(ct) is not true) return;
+
+        command.CommandText = "SELECT to_regclass('engineering.__ef_migrations_history') IS NOT NULL";
+        if (await command.ExecuteScalarAsync(ct) is true)
+        {
+            command.CommandText = """
+                SELECT EXISTS (SELECT 1 FROM engineering.__ef_migrations_history
+                    WHERE "MigrationId" = '20260813030000_AddEngineeringCommandCorrelation')
+                """;
+            if (await command.ExecuteScalarAsync(ct) is true) return;
+        }
+
+        command.CommandText = """
+            SELECT count(*) FROM engineering.command_plans
+            WHERE "Status" IS NULL OR "Status" NOT IN
+                ('Completed', 'Succeeded', 'PartiallySucceeded', 'Failed', 'Cancelled', 'Expired', 'Blocked')
+            """;
+        if (await command.ExecuteScalarAsync(ct) is long unfinished && unfinished > 0)
+            throw new InvalidOperationException(
+                $"Migration preflight found {unfinished} unfinished engineering command plan(s). " +
+                "Stop new plan creation and let existing plans finish before applying command correlation. No rows were changed.");
     }
 }

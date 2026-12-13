@@ -166,12 +166,13 @@ public class EngineeringSystemsDbContext(DbContextOptions<EngineeringSystemsDbCo
             p.Property(x => x.CorrelationId).HasMaxLength(100);
             p.Property(x => x.CausationId).HasMaxLength(100);
             p.Property(x => x.IdempotencyKey).HasMaxLength(200);
-            p.Ignore(x => x.Steps);
-            p.Ignore(x => x.ResourceAllocations);
+            p.Property(x => x.Version).IsConcurrencyToken();
             p.Ignore(x => x.DomainEvents);
 
-            p.HasMany<CommandPlanStep>().WithOne().HasForeignKey("CommandPlanId");
-            p.HasMany<ResourceAllocation>().WithOne().HasForeignKey("CommandPlanId");
+            p.HasMany(x => x.Steps).WithOne().HasForeignKey(x => x.CommandPlanId);
+            p.HasMany(x => x.ResourceAllocations).WithOne().HasForeignKey(x => x.CommandPlanId);
+            p.Navigation(x => x.Steps).UsePropertyAccessMode(PropertyAccessMode.Field);
+            p.Navigation(x => x.ResourceAllocations).UsePropertyAccessMode(PropertyAccessMode.Field);
 
             p.HasIndex(x => x.EngineeringSystemId);
             p.HasIndex(x => x.Status);
@@ -183,6 +184,7 @@ public class EngineeringSystemsDbContext(DbContextOptions<EngineeringSystemsDbCo
         {
             step.ToTable("command_plan_steps");
             step.HasKey(x => x.Id);
+            step.Property(x => x.Id).ValueGeneratedNever();
             step.Property(x => x.CapabilityCode).HasMaxLength(100).IsRequired();
             step.Property(x => x.Operation).HasMaxLength(50);
             step.Property(x => x.ValueUnit).HasMaxLength(20);
@@ -196,12 +198,14 @@ public class EngineeringSystemsDbContext(DbContextOptions<EngineeringSystemsDbCo
             step.Property(x => x.FailureCode).HasMaxLength(100);
             step.Ignore(x => x.Version);
             step.HasIndex(x => x.DeviceRole);
+            step.HasIndex(x => x.CommandId).IsUnique();
         });
 
         mb.Entity<ResourceAllocation>(alloc =>
         {
             alloc.ToTable("command_plan_resource_allocations");
             alloc.HasKey(x => x.Id);
+            alloc.Property(x => x.Id).ValueGeneratedNever();
             alloc.Property(x => x.ResourceCode).HasMaxLength(100).IsRequired();
         });
 
@@ -446,13 +450,7 @@ public class EngineeringSystemRepository(EngineeringSystemsDbContext ctx) : IEng
         foreach (var res in resources)
         {
             if (system.GetResource(res.Code) is null)
-            {
-                var restored = new EngineeringResource(res.Code, res.Maximum, res.Unit, res.Priority);
-                // Preserve the persisted allocation state (Available = Max - Reserved - Used).
-                restored.Reserve(res.Reserved + res.Used);
-                restored.Allocate(res.Used);
-                system.AddResource(restored);
-            }
+                system.AddResource(res);
         }
     }
 
@@ -517,21 +515,6 @@ public class EngineeringSystemRepository(EngineeringSystemsDbContext ctx) : IEng
     public async Task UpdateAsync(EngineeringSystem system, CancellationToken ct = default)
     {
         ctx.EngineeringSystems.Update(system);
-
-        // Engineering resources are standalone rows (not EF navigations on the aggregate), so a
-        // plain entity update would silently drop Reserved/Used changes. Persist the allocation
-        // state explicitly so reservations survive across requests/restarts.
-        foreach (var res in system.Resources)
-        {
-            await ctx.Set<EngineeringResource>()
-                .Where(r => r.EngineeringSystemId == system.Id && r.Code == res.Code)
-                .ExecuteUpdateAsync(s => s
-                    .SetProperty(r => r.Reserved, res.Reserved)
-                    .SetProperty(r => r.Used, res.Used)
-                    .SetProperty(r => r.Available, res.Available)
-                    .SetProperty(r => r.Priority, res.Priority), ct);
-        }
-
         await ctx.SaveChangesAsync(ct);
     }
 
@@ -550,32 +533,39 @@ public class EngineeringSystemRepository(EngineeringSystemsDbContext ctx) : IEng
 
 public class CommandPlanRepository(EngineeringSystemsDbContext ctx) : ICommandPlanRepository
 {
+    private IQueryable<CommandPlan> Plans => ctx.CommandPlans
+        .Include(x => x.Steps)
+        .Include(x => x.ResourceAllocations);
+
     public async Task<CommandPlan?> GetByIdAsync(Guid id, CancellationToken ct = default)
-        => await ctx.CommandPlans.FirstOrDefaultAsync(x => x.Id == id, ct);
+        => await Plans.SingleOrDefaultAsync(x => x.Id == id, ct);
+
+    public async Task<CommandPlan?> GetByCommandIdAsync(Guid commandId, CancellationToken ct = default)
+        => await Plans.SingleOrDefaultAsync(x => x.Steps.Any(s => s.CommandId == commandId), ct);
 
     public async Task<IReadOnlyCollection<CommandPlan>> GetBySystemAsync(EngineeringSystemId systemId, CancellationToken ct = default)
-        => await ctx.CommandPlans.Where(x => x.EngineeringSystemId == systemId)
+        => await Plans.Where(x => x.EngineeringSystemId == systemId)
             .OrderByDescending(x => x.CreatedAt).ToListAsync(ct);
 
     public async Task<IReadOnlyCollection<CommandPlan>> GetActiveAsync(CancellationToken ct = default)
-        => await ctx.CommandPlans
+        => await Plans
             .Where(x => x.Status == Domain.CommandPlanStatus.Requested
                 || x.Status == Domain.CommandPlanStatus.Reserved
                 || x.Status == Domain.CommandPlanStatus.Allocated
-                || x.Status == Domain.CommandPlanStatus.Executing)
+                 || x.Status == Domain.CommandPlanStatus.Executing
+                 || x.Status == Domain.CommandPlanStatus.WaitingForCommands)
             .ToListAsync(ct);
 
     public async Task AddAsync(CommandPlan plan, CancellationToken ct = default)
     {
         await ctx.CommandPlans.AddAsync(plan, ct);
-        foreach (var s in plan.Steps) s.CommandPlanId = plan.Id;
-        foreach (var a in plan.ResourceAllocations) a.CommandPlanId = plan.Id;
         await ctx.SaveChangesAsync(ct);
     }
 
     public async Task UpdateAsync(CommandPlan plan, CancellationToken ct = default)
     {
-        ctx.CommandPlans.Update(plan);
+        // All repository reads return tracked aggregates; save only the changed plan, steps,
+        // allocations and resources in the current unit of work.
         await ctx.SaveChangesAsync(ct);
     }
 }

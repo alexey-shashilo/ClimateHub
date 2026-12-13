@@ -1,40 +1,73 @@
+using System.IdentityModel.Tokens.Jwt;
 using System.Net.Http.Json;
+using System.Security.Claims;
+using System.Text;
 using System.Text.Json;
-using Microsoft.AspNetCore.Hosting;
+using ClimateHub.Infrastructure.InternalEvents;
+using ClimateHub.Migrator;
+using ClimateHub.Modules.Climate.Contracts;
+using ClimateHub.Modules.Climate.Domain.ClimatePlans;
+using ClimateHub.Modules.Climate.Domain.Repositories;
+using ClimateHub.Modules.EngineeringSystems.Application;
+using ClimateHub.Modules.EngineeringSystems.Domain;
+using ClimateHub.Modules.EngineeringSystems.Domain.Repositories;
+using ClimateHub.Modules.IAM.Domain;
+using ClimateHub.Modules.Needs.Domain;
+using ClimateHub.Modules.Needs.Domain.Repositories;
+using ClimateHub.SharedKernel.Primitives;
+using DotNet.Testcontainers.Builders;
+using DotNet.Testcontainers.Containers;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.IdentityModel.Tokens;
+using Testcontainers.PostgreSql;
 
 namespace ClimateHub.RuntimeRecoveryTests;
 
-public class RuntimeRestartRecoveryTests
+public class RuntimeRecoveryFixture : IAsyncLifetime
 {
-    private string _connectionString = "Host=localhost;Port=5432;Database=climate_hub_recovery;Username=climate_hub;Password=climate_hub_recovery;";
-    private int _mqttPort = 1883;
-    private string _mqttHost = "localhost";
+    private readonly PostgreSqlContainer _postgres = new PostgreSqlBuilder().WithImage("postgres:17-alpine").Build();
+    private readonly IContainer _mqtt = new ContainerBuilder()
+        .WithImage("eclipse-mosquitto:2.0.20")
+        .WithCommand("sh", "-c", "mosquitto -c /mosquitto/config/mosquitto.conf & wait")
+        .WithPortBinding(1883, true)
+        .WithResourceMapping(Encoding.UTF8.GetBytes("listener 1883\nallow_anonymous true\n"),
+            "/mosquitto/config/mosquitto.conf")
+        .WithWaitStrategy(Wait.ForUnixContainer().UntilPortIsAvailable(1883))
+        .Build();
 
-    public RuntimeRestartRecoveryTests()
+    public string ConnectionString => _postgres.GetConnectionString();
+    public string MqttHost => _mqtt.Hostname;
+    public int MqttPort => _mqtt.GetMappedPublicPort(1883);
+    public async Task SetBrokerResponsiveAsync(bool responsive)
     {
-        _connectionString = Environment.GetEnvironmentVariable("RECOVERY_PG_CONNECTION")
-            ?? "Host=localhost;Port=5432;Database=climate_hub_recovery;Username=climate_hub;Password=climate_hub_recovery;";
-        _mqttPort = int.TryParse(Environment.GetEnvironmentVariable("RECOVERY_MQTT_PORT"), out var mp) ? mp : 1883;
+        // Suspend the broker without releasing its dynamically assigned host port.
+        var result = await _mqtt.ExecAsync(["sh", "-c", responsive ? "kill -CONT $(pidof mosquitto)" : "kill -STOP $(pidof mosquitto)"]);
+        Assert.Equal(0, result.ExitCode);
     }
 
-    // ─── Recovery Host Factory ───────────────────────────────
-
-    private ApiHost CreateHost1() => new(_connectionString, _mqttHost, _mqttPort, "recovery-host-1");
-    private ApiHost CreateHost2() => new(_connectionString, _mqttHost, _mqttPort, "recovery-host-2");
-
-    private class ApiHost : WebApplicationFactory<Program>
+    public async Task InitializeAsync()
     {
-        private readonly string _cs;
-        private readonly string _mqttHost;
-        private readonly int _mqttPort;
-        private readonly string _clientId;
+        await Task.WhenAll(_postgres.StartAsync(), _mqtt.StartAsync());
+        await MigrationRunner.ApplyAllAsync(ConnectionString);
+    }
 
-        public ApiHost(string cs, string mqttHost, int mqttPort, string clientId)
-        {
-            _cs = cs; _mqttHost = mqttHost; _mqttPort = mqttPort; _clientId = clientId;
-        }
+    public async Task DisposeAsync() => await Task.WhenAll(
+        _postgres.DisposeAsync().AsTask(), _mqtt.DisposeAsync().AsTask());
+}
+
+public class RuntimeRestartRecoveryTests(RuntimeRecoveryFixture fixture) : IClassFixture<RuntimeRecoveryFixture>
+{
+    private readonly Guid _userId = Guid.NewGuid();
+    private ApiHost CreateHost1() => new(fixture, _userId, $"recovery-{_userId:N}-1");
+    private ApiHost CreateHost2() => new(fixture, _userId, $"recovery-{_userId:N}-2");
+
+    private sealed class ApiHost(RuntimeRecoveryFixture fixture, Guid userId, string clientId) : WebApplicationFactory<Program>
+    {
+        private const string SigningKey = "test-signing-key-that-is-at-least-32-characters-long";
 
         public HttpClient CreateClientWithAuth()
         {
@@ -44,308 +77,311 @@ public class RuntimeRestartRecoveryTests
             return client;
         }
 
-        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        protected override IHost CreateHost(IHostBuilder builder)
         {
-            builder.UseSetting("Jwt:SigningKey", "test-signing-key-that-is-at-least-32-characters-long");
-            builder.UseSetting("Jwt:Issuer", "ClimateHub");
-            builder.UseSetting("Jwt:Audience", "ClimateHub.Api");
-            builder.ConfigureAppConfiguration((context, config) =>
+            // The deferred host passes host configuration as entry-point arguments. The API
+            // reads Postgres configuration before Build(), so ConfigureAppConfiguration is too late.
+            builder.ConfigureHostConfiguration(config => config.AddInMemoryCollection(new Dictionary<string, string?>
             {
-                config.AddInMemoryCollection(new Dictionary<string, string?>
-                {
-                    ["Postgres:ConnectionString"] = _cs,
-                    ["Mqtt:Host"] = _mqttHost,
-                    ["Mqtt:Port"] = _mqttPort.ToString(),
-                    ["Mqtt:ClientId"] = _clientId,
-                    ["Mqtt:ReconnectBaseDelayMs"] = "1000",
-                    ["Mqtt:ReconnectMaxDelayMs"] = "5000",
-                    ["InfluxDb:Url"] = "http://localhost:8086",
-                    ["InfluxDb:Token"] = "recovery-token",
-                    ["InfluxDb:Organization"] = "climate-hub",
-                    ["InfluxDb:Bucket"] = "climate-hub",
-                });
-            });
+                ["Postgres:ConnectionString"] = fixture.ConnectionString,
+                ["Mqtt:Host"] = fixture.MqttHost,
+                ["Mqtt:Port"] = fixture.MqttPort.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ["Mqtt:ClientId"] = clientId,
+                ["Jwt:SigningKey"] = SigningKey,
+                ["Jwt:Issuer"] = "ClimateHub",
+                ["Jwt:Audience"] = "ClimateHub.Api",
+                ["Serilog:MinimumLevel:Default"] = "Warning",
+            }));
+            return base.CreateHost(builder);
         }
 
-        private static string GenerateToken()
+        private string GenerateToken()
         {
-            var key = new Microsoft.IdentityModel.Tokens.SymmetricSecurityKey(
-                System.Text.Encoding.UTF8.GetBytes("test-signing-key-that-is-at-least-32-characters-long"));
-            var creds = new Microsoft.IdentityModel.Tokens.SigningCredentials(
-                key, Microsoft.IdentityModel.Tokens.SecurityAlgorithms.HmacSha256);
-            var token = new System.IdentityModel.Tokens.Jwt.JwtSecurityToken(
+            var permissions = new[]
+            {
+                "building_configure", "device_configure", "device_register", "environment_read", "need_read",
+                "engineering_read", "engineering_configure", "command_read", "command_create"
+            };
+            var claims = permissions.Select(p => new Claim("permission", p))
+                .Prepend(new Claim(ClaimTypes.NameIdentifier, userId.ToString()));
+            var token = new JwtSecurityToken(
                 issuer: "ClimateHub", audience: "ClimateHub.Api",
-                claims: new[] {
-                    new System.Security.Claims.Claim("permission", "building_read"),
-                    new System.Security.Claims.Claim("permission", "building_configure"),
-                    new System.Security.Claims.Claim("permission", "device_read"),
-                    new System.Security.Claims.Claim("permission", "device_configure"),
-                    new System.Security.Claims.Claim("permission", "environment_read"),
-                    new System.Security.Claims.Claim("permission", "need_read"),
-                    new System.Security.Claims.Claim("permission", "need_configure"),
-                    new System.Security.Claims.Claim("permission", "need_execute"),
-                    new System.Security.Claims.Claim("permission", "engineering_read"),
-                    new System.Security.Claims.Claim("permission", "engineering_configure"),
-                    new System.Security.Claims.Claim("permission", "command_read"),
-                    new System.Security.Claims.Claim("permission", "command_create"),
-                    new System.Security.Claims.Claim("permission", "policy_read"),
-                    new System.Security.Claims.Claim("permission", "policy_configure"),
-                },
-                expires: DateTime.UtcNow.AddHours(2), signingCredentials: creds);
-            return new System.IdentityModel.Tokens.Jwt.JwtSecurityTokenHandler().WriteToken(token);
+                claims: claims, expires: DateTime.UtcNow.AddHours(2),
+                signingCredentials: new SigningCredentials(JwtSecurityKeys.Create(SigningKey), SecurityAlgorithms.HmacSha256));
+            return new JwtSecurityTokenHandler().WriteToken(token);
         }
     }
 
-    private async Task<string> CreateBuilding(HttpClient c)
+    private static async Task<JsonElement> ReadSuccessAsync(HttpResponseMessage response)
     {
-        var r = await c.PostAsJsonAsync("/api/v1/buildings", new { name = $"REC-{Guid.NewGuid():N}"[..15] });
-        r.EnsureSuccessStatusCode();
-        return (await r.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString()!;
-    }
-
-    private async Task<string> CreateFloor(HttpClient c, string b)
-    {
-        var r = await c.PostAsJsonAsync($"/api/v1/buildings/{b}/floors", new { name = "Ground", level = 0 });
-        r.EnsureSuccessStatusCode();
-        return (await r.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString()!;
-    }
-
-    private async Task<string> CreateRoom(HttpClient c, string f)
-    {
-        var r = await c.PostAsJsonAsync($"/api/v1/floors/{f}/rooms", new { name = "Recovery Room" });
-        r.EnsureSuccessStatusCode();
-        return (await r.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString()!;
-    }
-
-    private async Task<string> CreateDevice(HttpClient c, string prefix)
-    {
-        var r = await c.PostAsJsonAsync("/api/v1/devices", new
+        using (response)
         {
-            hardwareId = $"{prefix}-{Guid.NewGuid():N}"[..20],
-            name = $"{prefix} Device",
-            manufacturer = "Test",
-            modelName = "R-100",
-            protocolVersion = "1.0"
-        });
-        r.EnsureSuccessStatusCode();
-        return (await r.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString()!;
+            var body = await response.Content.ReadAsStringAsync();
+            Assert.True(response.IsSuccessStatusCode, $"{response.RequestMessage?.RequestUri}: {(int)response.StatusCode} {body}");
+            return JsonSerializer.Deserialize<JsonElement>(body);
+        }
     }
 
-    // ─── Test 1: Need survives restart ──────────────────────
+    private static async Task<Guid> CreateBuildingAsync(HttpClient client) =>
+        (await ReadSuccessAsync(await client.PostAsJsonAsync("/api/v1/buildings",
+            new { name = $"REC-{Guid.NewGuid():N}"[..15] }))).GetProperty("id").GetGuid();
+
+    private static async Task<(Guid BuildingId, Guid RoomId)> CreateRoomAsync(HttpClient client)
+    {
+        var buildingId = await CreateBuildingAsync(client);
+        var floorId = (await ReadSuccessAsync(await client.PostAsJsonAsync($"/api/v1/buildings/{buildingId}/floors",
+            new { name = "Ground", level = 0 }))).GetProperty("id").GetGuid();
+        var roomId = (await ReadSuccessAsync(await client.PostAsJsonAsync($"/api/v1/floors/{floorId}/rooms",
+            new { name = "Recovery Room" }))).GetProperty("id").GetGuid();
+        return (buildingId, roomId);
+    }
+
+    private static async Task<Guid> CreateEngineeringSystemAsync(HttpClient client, Guid buildingId) =>
+        (await ReadSuccessAsync(await client.PostAsJsonAsync("/api/v1/engineering-systems", new
+        {
+            buildingId,
+            name = "Recovery Ventilation",
+            systemType = "SupplyVentilation",
+            resources = new[] { new { code = "airflow_capacity", maximum = 5000.0, unit = "m3h" } }
+        }))).GetProperty("id").GetGuid();
 
     [Fact]
     public async Task NeedSurvivesRestart()
     {
-        string roomId, needId = "";
-        using (var h = CreateHost1())
+        Need need;
+        await using (var host = CreateHost1())
         {
-            var c = h.CreateClientWithAuth();
-            var b = await CreateBuilding(c);
-            var f = await CreateFloor(c, b);
-            roomId = await CreateRoom(c, f);
-
-            // Trigger need evaluation
-            var eval = await c.PostAsync($"/api/v1/needs/rooms/{roomId}/evaluate", null);
-            Assert.True(eval.IsSuccessStatusCode);
-
-            await Task.Delay(2000);
-
-            var needs = await c.GetAsync($"/api/v1/needs/rooms/{roomId}");
-            if (needs.IsSuccessStatusCode)
-            {
-                var j = await needs.Content.ReadFromJsonAsync<JsonElement>();
-                if (j.ValueKind == JsonValueKind.Array && j.GetArrayLength() > 0)
-                    needId = j[0].TryGetProperty("id", out var id) ? id.GetString() ?? "" : "";
-            }
+            using var client = host.CreateClientWithAuth();
+            var (buildingId, roomId) = await CreateRoomAsync(client);
+            // Seed an existing Need to isolate persistence from telemetry and violation detection.
+            need = Need.Create(BuildingId.From(buildingId), RoomId.From(roomId), NeedType.Co2Reduction,
+                NeedSeverity.High, 0, 1000, 600, 1600, 600, "co2");
+            await using var scope = host.Services.CreateAsyncScope();
+            await scope.ServiceProvider.GetRequiredService<INeedRepository>().AddAsync(need);
         }
 
-        using (var h2 = CreateHost2())
-        {
-            var c2 = h2.CreateClientWithAuth();
-            var health = await c2.GetAsync("/health/live");
-            Assert.True(health.IsSuccessStatusCode, "Liveness should pass after restart");
-
-            var needs = await c2.GetAsync($"/api/v1/needs/rooms/{roomId}");
-            Assert.True(needs.IsSuccessStatusCode, "Needs should be queryable after restart");
-        }
+        await using var restarted = CreateHost2();
+        using var restartedClient = restarted.CreateClientWithAuth();
+        var recovered = await ReadSuccessAsync(await restartedClient.GetAsync($"/api/v1/needs/{need.Id}"));
+        Assert.Equal(need.Id.Value, recovered.GetProperty("id").GetProperty("value").GetGuid());
+        Assert.Equal(nameof(NeedType.Co2Reduction), recovered.GetProperty("type").GetString());
     }
-
-    // ─── Test 2: Climate Plan survives restart ──────────────
 
     [Fact]
     public async Task ClimatePlanSurvivesRestart()
     {
-        string roomId = "";
-        using (var h = CreateHost1())
+        ClimatePlanDto plan;
+        await using (var host = CreateHost1())
         {
-            var c = h.CreateClientWithAuth();
-            var b = await CreateBuilding(c);
-            var f = await CreateFloor(c, b);
-            roomId = await CreateRoom(c, f);
-
-            var eval = await c.PostAsync($"/api/v1/needs/rooms/{roomId}/evaluate", null);
+            using var client = host.CreateClientWithAuth();
+            var (_, roomId) = await CreateRoomAsync(client);
+            await using var scope = host.Services.CreateAsyncScope();
+            var climate = scope.ServiceProvider.GetRequiredService<IClimateModule>();
+            // The HTTP plan endpoint previews plans; the execution entry point persists them.
+            var result = await climate.PlanRoomAndExecuteAsync(RoomId.From(roomId), Guid.NewGuid().ToString());
+            plan = Assert.IsType<ClimatePlanDto>(result.Plan);
         }
 
-        using (var h2 = CreateHost2())
-        {
-            var c2 = h2.CreateClientWithAuth();
-
-            var health = await c2.GetAsync("/health/live");
-            Assert.True(health.IsSuccessStatusCode);
-
-            var goalResp = await c2.GetAsync($"/api/v1/climate/goals/{roomId}");
-            Assert.True(goalResp.IsSuccessStatusCode || goalResp.StatusCode == System.Net.HttpStatusCode.NotFound,
-                "Climate goal endpoint should work after restart");
-        }
+        await using var restarted = CreateHost2();
+        using var restartedClient = restarted.CreateClientWithAuth();
+        await using var readScope = restarted.Services.CreateAsyncScope();
+        var recovered = await readScope.ServiceProvider.GetRequiredService<IClimatePlanRepository>()
+            .GetByIdAsync(ClimatePlanId.From(Guid.Parse(plan.PlanId)));
+        Assert.NotNull(recovered);
+        Assert.Equal(plan.RoomId, recovered.RoomId.ToString());
+        Assert.Equal(plan.GoalId, recovered.GoalId.ToString());
+        var goal = await ReadSuccessAsync(await restartedClient.GetAsync($"/api/v1/climate/goals/{plan.RoomId}"));
+        Assert.Equal(plan.GoalId, goal.GetProperty("goalId").GetString());
     }
-
-    // ─── Test 3: Engineering Plan survives restart ──────────
 
     [Fact]
     public async Task EngineeringPlanSurvivesRestart()
     {
-        string? engSystemId = null;
-        using (var h = CreateHost1())
+        Guid systemId;
+        CommandPlan plan;
+        await using (var host = CreateHost1())
         {
-            var c = h.CreateClientWithAuth();
-            var b = await CreateBuilding(c);
-
-            var eng = await c.PostAsJsonAsync("/api/v1/engineering-systems", new
-            {
-                buildingId = b,
-                name = "Recovery Ventilation",
-                systemType = "SupplyVentilation",
-                priority = 50,
-                capabilities = new[] { new { code = "eng.co2.reduce", dataType = "double", unit = "ppm", minimum = 0.0, maximum = 10000.0 } },
-                resources = new[] { new { code = "airflow_capacity", maximum = 5000.0, unit = "m3h", priority = 50 } }
-            });
-            eng.EnsureSuccessStatusCode();
-            engSystemId = (await eng.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString();
+            using var client = host.CreateClientWithAuth();
+            var buildingId = await CreateBuildingAsync(client);
+            systemId = await CreateEngineeringSystemAsync(client, buildingId);
+            plan = CreateEngineeringPlan(systemId, buildingId);
+            await using var scope = host.Services.CreateAsyncScope();
+            await scope.ServiceProvider.GetRequiredService<ICommandPlanRepository>().AddAsync(plan);
         }
 
-        using (var h2 = CreateHost2())
-        {
-            var c2 = h2.CreateClientWithAuth();
-            var health = await c2.GetAsync("/health/live");
-            Assert.True(health.IsSuccessStatusCode);
-
-            var plans = await c2.GetAsync($"/api/v1/engineering-systems/{engSystemId}/plans");
-            Assert.True(plans.IsSuccessStatusCode, "Engineering plans should be queryable after restart");
-
-            var resources = await c2.GetAsync($"/api/v1/engineering-systems/{engSystemId}/resources");
-            Assert.True(resources.IsSuccessStatusCode, "Engineering resources should be queryable after restart");
-        }
+        await using var restarted = CreateHost2();
+        using var restartedClient = restarted.CreateClientWithAuth();
+        var plans = await ReadSuccessAsync(await restartedClient.GetAsync($"/api/v1/engineering-systems/{systemId}/plans"));
+        var recovered = Assert.Single(plans.EnumerateArray());
+        Assert.Equal(plan.Id, recovered.GetProperty("id").GetGuid());
+        Assert.Equal(plan.CapabilityCode, recovered.GetProperty("capabilityCode").GetString());
+        Assert.Single(recovered.GetProperty("steps").EnumerateArray());
     }
-
-    // ─── Test 4: Command survives restart ───────────────────
 
     [Fact]
     public async Task CommandSurvivesRestart()
     {
-        string roomId = "";
-        using (var h = CreateHost1())
+        Guid commandId;
+        Guid deviceId;
+        const string capability = "control.fan-speed";
+        await using (var host = CreateHost1())
         {
-            var c = h.CreateClientWithAuth();
-            var b = await CreateBuilding(c);
-            var f = await CreateFloor(c, b);
-            roomId = await CreateRoom(c, f);
-
-            await c.PostAsJsonAsync("/api/v1/devices", new
+            using var client = host.CreateClientWithAuth();
+            var (buildingId, roomId) = await CreateRoomAsync(client);
+            var device = await ReadSuccessAsync(await client.PostAsJsonAsync("/api/v1/devices", new
             {
                 hardwareId = $"REC-CMD-{Guid.NewGuid():N}"[..20],
                 name = "Recovery Cmd",
                 manufacturer = "Test",
                 modelName = "RC-100",
                 protocolVersion = "1.0"
+            }));
+            deviceId = device.GetProperty("id").GetGuid();
+            using var assigned = await client.PostAsJsonAsync($"/api/v1/devices/{deviceId}/assignments", new { roomId });
+            assigned.EnsureSuccessStatusCode();
+            var command = await ReadSuccessAsync(await client.PostAsJsonAsync("/api/v1/commands", new
+            {
+                buildingId, roomId, deviceId, capabilityCode = capability, operation = "set", parametersJson = "{\"value\":30}"
+            }));
+            commandId = command.GetProperty("commandId").GetGuid();
+        }
+
+        await using var restarted = CreateHost2();
+        using var restartedClient = restarted.CreateClientWithAuth();
+        var recovered = await ReadSuccessAsync(await restartedClient.GetAsync($"/api/v1/commands/{commandId}"));
+        Assert.Equal(commandId, recovered.GetProperty("commandId").GetGuid());
+        Assert.Equal(deviceId, recovered.GetProperty("deviceId").GetGuid());
+        Assert.Equal(capability, recovered.GetProperty("capabilityCode").GetString());
+    }
+
+    [Fact]
+    public async Task ApiReportsLivenessAndReadinessAfterRestart()
+    {
+        await using (var host = CreateHost1())
+        {
+            using var client = host.CreateClient();
+            await WaitForReadinessAsync(client, System.Net.HttpStatusCode.OK);
+        }
+
+        await using var restarted = CreateHost2();
+        using var restartedClient = restarted.CreateClient();
+        await WaitForReadinessAsync(restartedClient, System.Net.HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task BrokerOutageMakesApiNotReadyButLeavesItLive()
+    {
+        await using var host = CreateHost1();
+        using var client = host.CreateClient();
+        await WaitForReadinessAsync(client, System.Net.HttpStatusCode.OK);
+        await fixture.SetBrokerResponsiveAsync(false);
+        try
+        {
+            await WaitForReadinessAsync(client, System.Net.HttpStatusCode.ServiceUnavailable);
+            using var live = await client.GetAsync("/health/live");
+            live.EnsureSuccessStatusCode();
+        }
+        finally
+        {
+            await fixture.SetBrokerResponsiveAsync(true);
+        }
+        await WaitForReadinessAsync(client, System.Net.HttpStatusCode.OK);
+    }
+
+    private static async Task WaitForReadinessAsync(HttpClient client, System.Net.HttpStatusCode expected)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+        do
+        {
+            using var response = await client.GetAsync("/health/ready", timeout.Token);
+            if (response.StatusCode == expected) return;
+        } while (await timer.WaitForNextTickAsync(timeout.Token));
+    }
+
+    [Fact]
+    public async Task OutboxWorkerProcessesAbandonedEntryAfterRestart()
+    {
+        var eventId = Guid.NewGuid();
+        await using (var host = CreateHost1())
+        {
+            using var client = host.CreateClientWithAuth();
+            var buildingId = await CreateBuildingAsync(client);
+            await using var scope = host.Services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<InternalEventsDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            // Seed an already-claimed entry so the first worker never sees it as pending.
+            db.InternalEventOutbox.Add(new InternalEventOutbox
+            {
+                EventId = eventId,
+                EventType = "need.recovery-test",
+                AggregateType = "need",
+                BuildingId = buildingId,
+                Status = "Processing",
+                ProcessingStartedAt = now,
+                OccurredAt = now,
+                AvailableAt = now,
+                CreatedAt = now
             });
+            await db.SaveChangesAsync();
         }
 
-        using (var h2 = CreateHost2())
+        var options = new DbContextOptionsBuilder<InternalEventsDbContext>().UseNpgsql(fixture.ConnectionString).Options;
+        await using var producerDb = new InternalEventsDbContext(options);
+        var abandoned = await producerDb.InternalEventOutbox.SingleAsync(x => x.EventId == eventId);
+        Assert.Equal("Processing", abandoned.Status);
+        abandoned.ProcessingStartedAt = DateTimeOffset.UtcNow.AddHours(-1);
+        await producerDb.SaveChangesAsync();
+
+        await using var restarted = CreateHost2();
+        using var restartedClient = restarted.CreateClient();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        while (!timeout.IsCancellationRequested)
         {
-            var c2 = h2.CreateClientWithAuth();
-            var health = await c2.GetAsync("/health/live");
-            Assert.True(health.IsSuccessStatusCode);
-
-            var cmds = await c2.GetAsync($"/api/v1/commands");
-            Assert.True(cmds.IsSuccessStatusCode, "Commands endpoint should work after restart");
+            var entry = await producerDb.InternalEventOutbox.AsNoTracking().SingleAsync(x => x.EventId == eventId);
+            if (entry.Status == "Processed")
+            {
+                Assert.True(await producerDb.SseEventLog.AnyAsync(x => x.EventId == eventId));
+                return;
+            }
+            await Task.Delay(100);
         }
+        Assert.Fail($"Restarted worker did not process outbox event {eventId}.");
     }
-
-    // ─── Test 5: Workers resume ─────────────────────────────
-
-    [Fact]
-    public async Task WorkersResumeAfterRestart()
-    {
-        using (var h = CreateHost1())
-        {
-            var c = h.CreateClientWithAuth();
-            await c.GetAsync("/api/v1/buildings");
-        }
-
-        using (var h2 = CreateHost2())
-        {
-            var c2 = h2.CreateClientWithAuth();
-            var health = await c2.GetAsync("/health/ready");
-            Assert.True(health.IsSuccessStatusCode, "Readiness (workers alive) after restart");
-
-            var live = await c2.GetAsync("/health/live");
-            Assert.True(live.IsSuccessStatusCode, "Liveness after restart");
-        }
-    }
-
-    // ─── Test 6: Outbox survives restart ────────────────────
-
-    [Fact]
-    public async Task OutboxSurvivesRestart()
-    {
-        using (var h = CreateHost1())
-        {
-            var c = h.CreateClientWithAuth();
-            // Create data that would generate outbox entries
-            var builds = await c.GetAsync("/api/v1/buildings");
-            Assert.True(builds.IsSuccessStatusCode, "Building list should work before restart");
-        }
-
-        using (var h2 = CreateHost2())
-        {
-            var c2 = h2.CreateClientWithAuth();
-            // Verify API still works – outbox workers start and process
-            var builds = await c2.GetAsync("/api/v1/buildings");
-            Assert.True(builds.IsSuccessStatusCode, "Building list should work after restart — outbox workers alive");
-        }
-    }
-
-    // ─── Test 7: Resource lock restored ─────────────────────
 
     [Fact]
     public async Task ResourceLockRestoredAfterRestart()
     {
-        string? engSystemId = null;
-        using (var h = CreateHost1())
+        Guid systemId;
+        CommandPlan plan;
+        await using (var host = CreateHost1())
         {
-            var c = h.CreateClientWithAuth();
-            var b = await CreateBuilding(c);
-            var eng = await c.PostAsJsonAsync("/api/v1/engineering-systems", new
-            {
-                buildingId = b,
-                name = "Recovery System",
-                systemType = "SupplyVentilation",
-                priority = 50,
-                capabilities = new[] { new { code = "eng.co2.reduce", dataType = "double", unit = "ppm", minimum = 0.0, maximum = 10000.0 } },
-                resources = new[] { new { code = "airflow_capacity", maximum = 5000.0, unit = "m3h", priority = 50 } }
-            });
-            eng.EnsureSuccessStatusCode();
-            engSystemId = (await eng.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString();
+            using var client = host.CreateClientWithAuth();
+            var buildingId = await CreateBuildingAsync(client);
+            systemId = await CreateEngineeringSystemAsync(client, buildingId);
+            plan = CreateEngineeringPlan(systemId, buildingId);
+            await using var scope = host.Services.CreateAsyncScope();
+            await scope.ServiceProvider.GetRequiredService<ICommandPlanRepository>().AddAsync(plan);
+            Assert.True((await scope.ServiceProvider.GetRequiredService<ResourceManager>().ReserveAsync(plan)).Success);
         }
 
-        using (var h2 = CreateHost2())
-        {
-            var c2 = h2.CreateClientWithAuth();
-            var health = await c2.GetAsync("/health/live");
-            Assert.True(health.IsSuccessStatusCode);
+        await using var restarted = CreateHost2();
+        using var restartedClient = restarted.CreateClientWithAuth();
+        var resources = await ReadSuccessAsync(await restartedClient.GetAsync($"/api/v1/engineering-systems/{systemId}/resources"));
+        var resource = Assert.Single(resources.EnumerateArray());
+        Assert.Equal("airflow_capacity", resource.GetProperty("code").GetString());
+        Assert.Equal(plan.RequestedValue, resource.GetProperty("reserved").GetDouble());
+        Assert.Equal(5000 - plan.RequestedValue, resource.GetProperty("available").GetDouble());
 
-            var resources = await c2.GetAsync($"/api/v1/engineering-systems/{engSystemId}/resources");
-            Assert.True(resources.IsSuccessStatusCode, "Resources should be queryable after restart");
-        }
+        var plans = await ReadSuccessAsync(await restartedClient.GetAsync($"/api/v1/engineering-systems/{systemId}/plans"));
+        var recovered = Assert.Single(plans.EnumerateArray());
+        Assert.Equal(plan.Id, recovered.GetProperty("id").GetGuid());
+        Assert.Equal(nameof(CommandPlanStatus.Reserved), recovered.GetProperty("status").GetString());
+        var allocation = Assert.Single(recovered.GetProperty("resourceAllocations").EnumerateArray());
+        Assert.Equal(plan.RequestedValue, allocation.GetProperty("amount").GetDouble());
     }
+
+    private static CommandPlan CreateEngineeringPlan(Guid systemId, Guid buildingId) =>
+        CommandPlan.Create(EngineeringSystemId.From(systemId), "ventilation", EngineeringCapabilityCodes.IncreaseAirFlow,
+            300, "m3h", null, [new CommandPlanStep("control.fan-speed", "set", 30)], buildingId: BuildingId.From(buildingId));
 }

@@ -156,9 +156,11 @@ public class NeedsRepository(NeedsDbContext ctx) : INeedRepository
         return await ctx.Needs.Where(n =>
             n.Status == NeedStatus.Detected || n.Status == NeedStatus.Planning || n.Status == NeedStatus.Planned ||
             n.Status == NeedStatus.Executing || n.Status == NeedStatus.WaitingForEffect || n.Status == NeedStatus.Blocked)
-            .Where(n => n.CooldownUntil == null || n.CooldownUntil <= now)
-            .Where(n => n.EffectEvaluationDueAt == null || n.EffectEvaluationDueAt <= now)
-            .Where(n => n.LastEvaluationAt == null || n.LastEvaluationAt <= now.AddMinutes(-2))
+            .Where(n => (n.SelectedEngineeringSystemId == NeedEvaluationService.ClimateOrchestrator && n.ActiveCommandPlanId != null
+                         && n.Status != NeedStatus.Blocked)
+                || ((n.CooldownUntil == null || n.CooldownUntil <= now)
+                    && (n.EffectEvaluationDueAt == null || n.EffectEvaluationDueAt <= now)
+                    && (n.LastEvaluationAt == null || n.LastEvaluationAt <= now.AddMinutes(-2))))
             .OrderByDescending(n => n.Severity).Select(n => ToDto(n)).ToListAsync(ct);
     }
 

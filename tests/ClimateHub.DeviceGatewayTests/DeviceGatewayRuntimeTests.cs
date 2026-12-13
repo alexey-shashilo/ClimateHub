@@ -155,13 +155,15 @@ public class DeviceGatewayRuntimeTests
         Assert.True(CommandTransitions.IsValid(CommandStatus.Published, CommandStatus.Acknowledged));
         Assert.True(CommandTransitions.IsValid(CommandStatus.Acknowledged, CommandStatus.Executing));
         Assert.True(CommandTransitions.IsValid(CommandStatus.Executing, CommandStatus.Succeeded));
+        Assert.True(CommandTransitions.IsValid(CommandStatus.Published, CommandStatus.Succeeded));
+        Assert.True(CommandTransitions.IsValid(CommandStatus.Queued, CommandStatus.TimedOut));
     }
 
     [Fact]
     public void CommandTransitions_InvalidTransition_Fails()
     {
         Assert.False(CommandTransitions.IsValid(CommandStatus.Created, CommandStatus.Succeeded));
-        Assert.False(CommandTransitions.IsValid(CommandStatus.Published, CommandStatus.Succeeded));
+        Assert.False(CommandTransitions.IsValid(CommandStatus.Queued, CommandStatus.Succeeded));
         Assert.False(CommandTransitions.IsValid(CommandStatus.Succeeded, CommandStatus.Failed));
     }
 

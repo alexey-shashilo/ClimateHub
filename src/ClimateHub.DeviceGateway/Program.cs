@@ -27,7 +27,7 @@ try
     builder.Services.AddBuildingModule(postgresConnectionString);
     builder.Services.AddDevicesModule(postgresConnectionString);
     builder.Services.AddEnvironmentModule(postgresConnectionString);
-    builder.Services.AddCommandsModule(postgresConnectionString);
+    builder.Services.AddCommandsModule(postgresConnectionString, runWorkers: false);
     builder.Services.AddScoped<TelemetryIngestionHandler>();
     builder.Services.AddScoped<CommandEventConsumer>();
     builder.Services.AddSingleton<GatewayRuntimeState>();

@@ -141,11 +141,36 @@ public class ClimatePlan : Entity<ClimatePlanId>, IAggregateRoot
     public void SetReservingResources() { Transition(ClimatePlanStatus.ReservingResources); }
     public void SetReady() { Transition(ClimatePlanStatus.Ready); }
     public void Start() { Transition(ClimatePlanStatus.Executing); StartedAt = DateTimeOffset.UtcNow; }
+    public void HoldUncertainDispatch(string code, string reason)
+    {
+        if (Status != ClimatePlanStatus.Executing) throw new InvalidOperationException("Plan is not executing");
+        FailureCode = code;
+        FailureReason = reason;
+        Version++;
+    }
 
     public void WaitForEffect()
     {
         Transition(ClimatePlanStatus.WaitingForEffect);
         WaitingForEffectAt = DateTimeOffset.UtcNow;
+    }
+
+    public bool HasConfirmedDispatch => Status == ClimatePlanStatus.WaitingForEffect
+        && SubPlans.Any(sp => sp.Status == SubPlanStatus.EngineeringSucceeded)
+        && SubPlans.All(sp => sp.Status == SubPlanStatus.EngineeringSucceeded
+            || (sp.PriorityCategory == "Blocked" && sp.EngineeringCommandPlanId is null && sp.StartedAt is null));
+
+    public void ConfirmDispatch()
+    {
+        if (Status == ClimatePlanStatus.Executing)
+            WaitForEffect();
+        else
+        {
+            WaitingForEffectAt = DateTimeOffset.UtcNow;
+            Version++;
+        }
+        FailureCode = null;
+        FailureReason = null;
     }
 
     public void PartiallyComplete()
@@ -275,7 +300,8 @@ public class EngineeringSubPlan
     public void SetReady() { Status = SubPlanStatus.Ready; Version++; }
     public void BlockByDependency() { Status = SubPlanStatus.BlockedByDependency; Version++; }
     public void AssignSystem(string systemId) { EngineeringSystemId = systemId; Version++; }
-    public void AssignCommandPlan(string commandPlanId) { EngineeringCommandPlanId = commandPlanId; Status = SubPlanStatus.Executing; StartedAt = DateTimeOffset.UtcNow; Version++; }
+    public void BeginDispatch() { Status = SubPlanStatus.Executing; StartedAt = DateTimeOffset.UtcNow; Version++; }
+    public void AssignCommandPlan(string commandPlanId) { EngineeringCommandPlanId = commandPlanId; Status = SubPlanStatus.Executing; StartedAt ??= DateTimeOffset.UtcNow; Version++; }
     public void MarkEngineeringSucceeded() { Status = SubPlanStatus.EngineeringSucceeded; Version++; }
     public void MarkEngineeringFailed(string? code = null) { Status = SubPlanStatus.EngineeringFailed; FailureCode = code; FailedAt = DateTimeOffset.UtcNow; Version++; }
     public void WaitForEffect() { Status = SubPlanStatus.WaitingForEffect; Version++; }

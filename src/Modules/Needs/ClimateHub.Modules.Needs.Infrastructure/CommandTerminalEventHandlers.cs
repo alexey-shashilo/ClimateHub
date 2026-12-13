@@ -56,13 +56,11 @@ public class CommandTerminalEventHandlers
                 return;
             }
 
-            // Bind the command if the need isn't yet tracking it (automatic orchestration binds
-            // lazily from the command.terminal event).
-            if (need.ActiveCommandId is null)
-            {
-                need.MarkExecuting(new NeedsDomain.CommandId(commandId.Value));
-                await needRepo.UpdateAsync(need, ct);
-            }
+            // Correlation identifies the Need, not ownership of an individual command.
+            // Never bind a step of a Climate plan as a direct Need command.
+            if (!NeedEvaluationService.IsClimateLinked(need.SelectedEngineeringSystemId, need.ActiveCommandPlanId)
+                && need.ActiveCommandId != new NeedsDomain.CommandId(commandId.Value))
+                return;
 
             var trigger = status switch
             {

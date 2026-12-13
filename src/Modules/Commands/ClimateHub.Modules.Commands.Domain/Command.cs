@@ -85,7 +85,6 @@ public class Command : Entity<CommandId>, IAggregateRoot
 
     public void Acknowledge()
     {
-        if (Status == CommandStatus.CancellationRequested) { /* allow ack even during cancel */ }
         TransitionTo(CommandStatus.Acknowledged);
         AcknowledgedAt = DateTimeOffset.UtcNow;
     }
@@ -100,10 +99,11 @@ public class Command : Entity<CommandId>, IAggregateRoot
         CompletedAt = DateTimeOffset.UtcNow;
     }
 
-    public void Cancel()
+    public void Cancel(string? reason = null)
     {
-        if (Status == CommandStatus.CancellationRequested) { TransitionTo(CommandStatus.Cancelled); CancelledAt = DateTimeOffset.UtcNow; }
-        else { TransitionTo(CommandStatus.Cancelled); CancelledAt = DateTimeOffset.UtcNow; }
+        TransitionTo(CommandStatus.Cancelled);
+        LastErrorCode = reason;
+        CancelledAt = CompletedAt = DateTimeOffset.UtcNow;
     }
 
     public void RequestCancellation() { TransitionTo(CommandStatus.CancellationRequested); }
