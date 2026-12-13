@@ -127,9 +127,15 @@ public class CancelCommandHandler(ICommandRepository cmdRepo, ICommandOutboxRepo
                 Topic = topic,
                 Payload = JsonSerializer.Serialize(new
                 {
-                    messageId = Guid.NewGuid(), messageType = "command.cancel", protocolVersion = "1.0",
-                    buildingId = cmd.BuildingId.Value, deviceId = cmd.DeviceId.Value, commandId = cmd.Id.Value,
-                    attemptNumber = cmd.CurrentAttemptNumber, createdAt = DateTimeOffset.UtcNow, payload = new { }
+                    messageId = Guid.NewGuid(),
+                    messageType = "command.cancel",
+                    protocolVersion = "1.0",
+                    buildingId = cmd.BuildingId.Value,
+                    deviceId = cmd.DeviceId.Value,
+                    commandId = cmd.Id.Value,
+                    attemptNumber = cmd.CurrentAttemptNumber,
+                    createdAt = DateTimeOffset.UtcNow,
+                    payload = new { }
                 }),
                 Status = "Pending",
                 CreatedAt = DateTimeOffset.UtcNow,

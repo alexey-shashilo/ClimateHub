@@ -276,16 +276,16 @@ public class TelemetryIngestionHandler
         async Task TrackCurrentParameterAsync(string parameter, double? value, string unit)
         {
             if (value.HasValue && await _stateRepository.TryUpsertLatestParameterAsync(new RoomParameterEntity
-                {
-                    RoomId = roomId.Value,
-                    Parameter = parameter,
-                    Value = value,
-                    Unit = unit,
-                    MeasuredAt = measuredAt,
-                    ReceivedAt = now,
-                    Quality = quality,
-                    SourceDeviceId = deviceId
-                }, cancellationToken))
+            {
+                RoomId = roomId.Value,
+                Parameter = parameter,
+                Value = value,
+                Unit = unit,
+                MeasuredAt = measuredAt,
+                ReceivedAt = now,
+                Quality = quality,
+                SourceDeviceId = deviceId
+            }, cancellationToken))
                 changedParameters.Add(parameter);
         }
     }

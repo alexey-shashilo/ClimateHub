@@ -65,8 +65,13 @@ public class MigrationsVerificationTests : IAsyncLifetime
             await first.SaveChangesAsync();
             var item = new CommandOutbox
             {
-                CommandId = command.Id, DeviceId = command.DeviceId, Topic = "test/execute", Payload = "{}",
-                Status = "Pending", CreatedAt = DateTimeOffset.UtcNow, AvailableAt = DateTimeOffset.UtcNow
+                CommandId = command.Id,
+                DeviceId = command.DeviceId,
+                Topic = "test/execute",
+                Payload = "{}",
+                Status = "Pending",
+                CreatedAt = DateTimeOffset.UtcNow,
+                AvailableAt = DateTimeOffset.UtcNow
             };
             await firstRepo.AddAsync(item);
             return item;

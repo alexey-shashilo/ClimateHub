@@ -31,7 +31,11 @@ public class EndToEndScenario : IClassFixture<EndToEndFixture>
 
         using var created = await _http.PostAsJsonAsync("/api/v1/commands", new
         {
-            buildingId, roomId, deviceId, capabilityCode = "control.fan-speed", operation = "set",
+            buildingId,
+            roomId,
+            deviceId,
+            capabilityCode = "control.fan-speed",
+            operation = "set",
             parametersJson = "{\"value\":30}"
         });
         created.EnsureSuccessStatusCode();

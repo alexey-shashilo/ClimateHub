@@ -108,9 +108,14 @@ public class ProductionE2EScenarios : IClassFixture<E2eProductionFixture>
         var handler = scope.ServiceProvider.GetRequiredService<CreateCommandHandler>();
         Task<ClimateHub.Modules.Commands.Domain.Command> QueueAsync() => handler.HandleAsync(new CreateCommandRequest
         {
-            BuildingId = ctx.BuildingId, RoomId = ctx.RoomId, DeviceId = ctx.FanDeviceId,
-            CapabilityCode = "control.fan-speed", Operation = "set", ParametersJson = "{\"value\":30}",
-            CreatedBy = "system:engineering-systems:hvac", CorrelationId = need.Id.ToString()
+            BuildingId = ctx.BuildingId,
+            RoomId = ctx.RoomId,
+            DeviceId = ctx.FanDeviceId,
+            CapabilityCode = "control.fan-speed",
+            Operation = "set",
+            ParametersJson = "{\"value\":30}",
+            CreatedBy = "system:engineering-systems:hvac",
+            CorrelationId = need.Id.ToString()
         });
 
         string firstId;

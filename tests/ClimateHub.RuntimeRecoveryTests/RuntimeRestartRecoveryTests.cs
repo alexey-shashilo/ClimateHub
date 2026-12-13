@@ -241,7 +241,12 @@ public class RuntimeRestartRecoveryTests(RuntimeRecoveryFixture fixture) : IClas
             assigned.EnsureSuccessStatusCode();
             var command = await ReadSuccessAsync(await client.PostAsJsonAsync("/api/v1/commands", new
             {
-                buildingId, roomId, deviceId, capabilityCode = capability, operation = "set", parametersJson = "{\"value\":30}"
+                buildingId,
+                roomId,
+                deviceId,
+                capabilityCode = capability,
+                operation = "set",
+                parametersJson = "{\"value\":30}"
             }));
             commandId = command.GetProperty("commandId").GetGuid();
         }

@@ -11,6 +11,9 @@ insert_final_newline = true
 [*.{cs,xaml}]
 indent_size = 4
 
+[*.cs]
+end_of_line = lf
+
 [*.{json,yml,yaml}]
 indent_size = 2
 
