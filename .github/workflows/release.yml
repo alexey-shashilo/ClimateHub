@@ -52,7 +52,7 @@ jobs:
         run: dotnet restore
 
       - name: Build
-        run: dotnet build --no-restore --warningsaserrors
+        run: dotnet build --no-restore -warnaserror
 
       - name: Architecture Tests
         run: dotnet test --no-build --filter "FullyQualifiedName~ArchitectureTests"
@@ -158,7 +158,7 @@ jobs:
         run: dotnet restore
 
       - name: Build Release
-        run: dotnet build -c Release --no-restore --warningsaserrors
+        run: dotnet build -c Release --no-restore -warnaserror
 
       - name: Publish API
         run: dotnet publish src/ClimateHub.Api/ClimateHub.Api.csproj -c Release -o artifacts/api
