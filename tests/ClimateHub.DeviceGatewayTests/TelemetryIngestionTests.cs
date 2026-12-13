@@ -106,15 +106,40 @@ public class TelemetryIngestionTests : IAsyncLifetime
         Assert.Equal("humidity", Assert.Single(payload.RootElement.GetProperty("changed_parameters").EnumerateArray()).GetString());
     }
 
-    private async Task IngestAsync(string message)
+    [Theory]
+    [InlineData("device")]
+    [InlineData("building")]
+    [InlineData("assignment")]
+    public async Task UnmatchedIdentity_DoesNotPersistOrPublishTelemetry(string mismatch)
+    {
+        var messageId = Guid.NewGuid().ToString();
+        var message = CreateMessage(messageId, DateTimeOffset.UtcNow, temperatureC: 23);
+        var otherBuilding = BuildingId.From(Guid.NewGuid());
+        var topicBuilding = mismatch == "building" ? otherBuilding : _buildingId;
+        var topicDevice = mismatch == "device" ? DeviceId.From(Guid.NewGuid()) : _deviceId;
+        var assignmentBuilding = mismatch == "assignment" ? otherBuilding : _buildingId;
+        await IngestAsync(message, $"climate-hub/v1/{topicBuilding}/{topicDevice}/telemetry/environment", assignmentBuilding);
+
+        await using var environment = CreateEnvironmentContext();
+        await using var internalEvents = CreateInternalEventsContext();
+        Assert.False(await environment.MessageInbox.AnyAsync());
+        Assert.False(await environment.RoomParameters.AnyAsync());
+        Assert.False(await environment.TelemetryOutbox.AnyAsync());
+        Assert.False(await internalEvents.InternalEventOutbox.AnyAsync());
+
+        await IngestAsync(message);
+        Assert.Equal(messageId, (await environment.MessageInbox.SingleAsync()).MessageIdStr);
+    }
+
+    private async Task IngestAsync(string message, string? topic = null, BuildingId? assignmentBuilding = null)
     {
         await using var environment = CreateEnvironmentContext();
         await using var internalEvents = CreateInternalEventsContext();
         var handler = new TelemetryIngestionHandler(environment, new MessageInboxRepository(environment),
             new RoomEnvironmentStateRepository(environment), new TelemetryOutboxRepository(environment),
-            new BuildingModule(), new DevicesModule(_roomId), _eventBus,
+            new BuildingModule(_roomId, assignmentBuilding ?? _buildingId), new DevicesModule(_roomId), _eventBus,
             new InternalEventOutboxRepository(internalEvents), NullLogger<TelemetryIngestionHandler>.Instance);
-        await handler.HandleAsync($"climate-hub/v1/{_buildingId}/{_deviceId}/telemetry/environment", message);
+        await handler.HandleAsync(topic ?? $"climate-hub/v1/{_buildingId}/{_deviceId}/telemetry/environment", message);
     }
 
     private EnvironmentDbContext CreateEnvironmentContext() => new(new DbContextOptionsBuilder<EnvironmentDbContext>()
@@ -134,8 +159,10 @@ public class TelemetryIngestionTests : IAsyncLifetime
             payload = new { temperatureC, relativeHumidityPct = humidityPct }
         });
 
-    private sealed class BuildingModule : IBuildingModule
+    private sealed class BuildingModule(RoomId room, BuildingId building) : IBuildingModule
     {
+        public Task<BuildingId?> GetRoomBuildingIdAsync(RoomId roomId, CancellationToken cancellationToken)
+            => Task.FromResult<BuildingId?>(roomId == room ? building : null);
         public Task<bool> BuildingExistsAsync(BuildingId buildingId, CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<bool> FloorExistsAsync(FloorId floorId, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<bool> RoomExistsAsync(RoomId roomId, CancellationToken cancellationToken) => throw new NotSupportedException();

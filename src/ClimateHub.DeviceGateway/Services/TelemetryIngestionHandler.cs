@@ -95,11 +95,14 @@ public class TelemetryIngestionHandler
             return;
         }
 
-        // 4. Parse IDs
-        if (!Guid.TryParse(envelope.BuildingId, out var buildingGuid) ||
-            !Guid.TryParse(envelope.DeviceId, out var deviceGuid))
+        // 4. Bind the envelope to the identity authorized by the MQTT topic.
+        if (!Guid.TryParse(buildingIdStr, out var buildingGuid) ||
+            !Guid.TryParse(deviceIdStr, out var deviceGuid) ||
+            buildingGuid == Guid.Empty || deviceGuid == Guid.Empty ||
+            !Guid.TryParse(envelope.BuildingId, out var envelopeBuilding) || envelopeBuilding != buildingGuid ||
+            !Guid.TryParse(envelope.DeviceId, out var envelopeDevice) || envelopeDevice != deviceGuid)
         {
-            _logger.LogWarning("Invalid UUID in topic {Topic}", topic);
+            _logger.LogWarning("Telemetry identity does not match topic {Topic}", topic);
             return;
         }
 
@@ -122,19 +125,16 @@ public class TelemetryIngestionHandler
             return;
         }
 
-        // 7. Verify building exists
-        var buildingExists = await _buildingModule.BuildingExistsAsync(buildingId, cancellationToken);
-        if (!buildingExists)
-        {
-            _logger.LogWarning("Unknown building {BuildingId} from topic {Topic}", buildingId, topic);
-            return;
-        }
-
-        // 8. Get device room assignment
+        // 7. Validate the registered room assignment against the topic building.
         var roomId = await _devicesModule.GetDeviceRoomAssignmentAsync(deviceId, cancellationToken);
         if (roomId is null)
         {
             _logger.LogWarning("Device {DeviceId} not assigned to any room", deviceId);
+            return;
+        }
+        if (await _buildingModule.GetRoomBuildingIdAsync(roomId.Value, cancellationToken) != buildingId)
+        {
+            _logger.LogWarning("Room assignment of device {DeviceId} does not match building {BuildingId}", deviceId, buildingId);
             return;
         }
 

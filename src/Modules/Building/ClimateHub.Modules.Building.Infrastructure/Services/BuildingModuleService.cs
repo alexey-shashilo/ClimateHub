@@ -29,4 +29,7 @@ public class BuildingModuleService(
         var building = await buildingRepository.GetByIdAsync(buildingId, cancellationToken);
         return building is null ? null : new BuildingInfo(building.Id, building.Name);
     }
+
+    public async Task<BuildingId?> GetRoomBuildingIdAsync(RoomId roomId, CancellationToken cancellationToken = default)
+        => (await roomRepository.GetByIdAsync(roomId, cancellationToken))?.BuildingId;
 }
