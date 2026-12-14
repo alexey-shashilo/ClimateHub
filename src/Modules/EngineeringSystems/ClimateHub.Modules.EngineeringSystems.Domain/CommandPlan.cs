@@ -87,8 +87,11 @@ public class CommandPlan : Entity<Guid>, IAggregateRoot
     public DateTimeOffset? CancelledAt { get; private set; }
     public DateTimeOffset? ExpiresAt { get; private set; }
     public string? FailureCode { get; private set; }
+    public bool UsesDispatchRecoveryProtocol { get; private set; }
     public DateTimeOffset? ResourcesReleasedAt { get; private set; }
     public bool IsTerminal => IsTerminalStatus(Status);
+    public bool RequiresDispatchReconciliation => FailureCode is EngineeringErrors.AllocatedDispatchRequiresReconciliation
+        or EngineeringErrors.HvacParallelDispatchRequiresReconciliation;
 
     private readonly List<CommandPlanStep> _steps = new();
     public IReadOnlyCollection<CommandPlanStep> Steps => _steps.AsReadOnly();
@@ -137,6 +140,11 @@ public class CommandPlan : Entity<Guid>, IAggregateRoot
 
     public void Reserve() => Transition(CommandPlanStatus.Reserved);
     public void Allocate() => Transition(CommandPlanStatus.Allocated);
+    public void AllocateForDispatch()
+    {
+        Allocate();
+        UsesDispatchRecoveryProtocol = true;
+    }
     public void SetPlanning() { Transition(CommandPlanStatus.Planning); }
     public void SetReady() { Transition(CommandPlanStatus.Ready); }
     public void SetWaitingForCommands() { Transition(CommandPlanStatus.WaitingForCommands); }
@@ -188,7 +196,7 @@ public class CommandPlan : Entity<Guid>, IAggregateRoot
 
     public bool MarkResourcesReleased()
     {
-        if (ResourcesReleasedAt is not null || _resourceAllocations.Count == 0)
+        if (RequiresDispatchReconciliation || ResourcesReleasedAt is not null || _resourceAllocations.Count == 0)
             return false;
 
         ResourcesReleasedAt = DateTimeOffset.UtcNow;
@@ -204,6 +212,23 @@ public class CommandPlan : Entity<Guid>, IAggregateRoot
         step.SetReady();
         step.Start(commandId);
         Version++;
+    }
+
+    public void AbortAllocatedDispatch(string noDispatchFailureCode)
+    {
+        if (Status != CommandPlanStatus.Allocated || !UsesDispatchRecoveryProtocol)
+            throw new InvalidOperationException("Only allocations using the dispatch recovery protocol can be recovered.");
+
+        var noDispatchProven = StartedAt is null && ResourcesReleasedAt is null
+            && _steps.All(s => s.CommandId is null && s.StartedAt is null
+                && s.Status is CommandPlanStepStatus.Pending or CommandPlanStepStatus.Ready
+                    or CommandPlanStepStatus.Failed or CommandPlanStepStatus.Skipped);
+
+        foreach (var step in _steps.Where(s => s.CommandId is null && s.StartedAt is null
+                     && s.Status is CommandPlanStepStatus.Pending or CommandPlanStepStatus.Ready))
+            step.Skip();
+
+        Fail(noDispatchProven ? noDispatchFailureCode : EngineeringErrors.AllocatedDispatchRequiresReconciliation);
     }
 
     public bool ApplyCommandTerminal(Guid commandId, string status)
@@ -248,7 +273,7 @@ public class CommandPlan : Entity<Guid>, IAggregateRoot
         else SetPartiallySucceeded();
     }
 
-    public bool HasConfirmedDeviceFailure() => Status == CommandPlanStatus.Failed
+    public bool HasConfirmedDeviceFailure() => Status == CommandPlanStatus.Failed && !RequiresDispatchReconciliation
         && _steps.Any(x => x.Required && x.FailureCode == EngineeringErrors.DeviceReportedCommandFailure)
         && _steps.Where(x => x.CommandId.HasValue).All(x =>
             x.Status == CommandPlanStepStatus.Succeeded || x.FailureCode == EngineeringErrors.DeviceReportedCommandFailure);

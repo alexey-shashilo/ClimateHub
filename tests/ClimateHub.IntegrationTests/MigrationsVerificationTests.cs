@@ -127,6 +127,7 @@ public class MigrationsVerificationTests : IAsyncLifetime
         const string priorEngineering = "20260813020000_ReconcileEngineeringCommandPlanSchema";
         const string newClimate = "20261207150600_EnsureUniqueRoomClimateGoal";
         const string newEngineering = "20260813030000_AddEngineeringCommandCorrelation";
+        const string dispatchRecovery = "20261214022000_AddAllocatedDispatchRecoveryProtocol";
         const string duplicateGoal = """
             INSERT INTO climate.climate_goals
             SELECT (jsonb_populate_record(NULL::climate.climate_goals,
@@ -204,11 +205,15 @@ public class MigrationsVerificationTests : IAsyncLifetime
         await MigrationRunner.ApplyAllAsync(_connectionString);
         Assert.Contains(newClimate, await climate.Database.GetAppliedMigrationsAsync());
         Assert.Contains(newEngineering, await engineering.Database.GetAppliedMigrationsAsync());
+        Assert.Contains(dispatchRecovery, await engineering.Database.GetAppliedMigrationsAsync());
+        Assert.False(engineering.Database.HasPendingModelChanges());
         Assert.Equal(legacyRows, await ReadLegacyRowsAsync(source));
         Assert.Equal(2L, await ScalarAsync<long>(source,
             """SELECT count(*) FROM engineering.command_plan_steps WHERE "CommandId" IS NULL"""));
         Assert.Equal(1L, await ScalarAsync<long>(source,
             """SELECT count(*) FROM engineering.command_plans WHERE "ResourcesReleasedAt" IS NULL"""));
+        Assert.Equal(1L, await ScalarAsync<long>(source,
+            "SELECT count(*) FROM engineering.command_plans WHERE NOT \"UsesDispatchRecoveryProtocol\""));
 
         await ExecuteAsync(source, """UPDATE engineering.command_plans SET "Status" = 'Executing'""");
         await MigrationRunner.CheckPreflightAsync(_connectionString);
@@ -239,6 +244,7 @@ public class MigrationsVerificationTests : IAsyncLifetime
         await MigrationRunner.ApplyAllAsync(_connectionString);
         Assert.Contains(newClimate, await climate.Database.GetAppliedMigrationsAsync());
         Assert.Contains(newEngineering, await engineering.Database.GetAppliedMigrationsAsync());
+        Assert.Contains(dispatchRecovery, await engineering.Database.GetAppliedMigrationsAsync());
         Assert.Equal(legacyRows, await ReadLegacyRowsAsync(source));
         Assert.Equal(2L, await ScalarAsync<long>(source,
             """SELECT count(*) FROM engineering.command_plan_steps WHERE "CommandId" IS NULL"""));
@@ -291,7 +297,7 @@ public class MigrationsVerificationTests : IAsyncLifetime
                AND NOT EXISTS (
                    SELECT FROM information_schema.columns WHERE table_schema = 'engineering'
                    AND ((table_name = 'command_plan_steps' AND column_name = 'CommandId')
-                     OR (table_name = 'command_plans' AND column_name = 'ResourcesReleasedAt')))
+                      OR (table_name = 'command_plans' AND column_name IN ('ResourcesReleasedAt', 'UsesDispatchRecoveryProtocol'))))
             """));
     }
 
@@ -299,7 +305,7 @@ public class MigrationsVerificationTests : IAsyncLifetime
     [
         await ScalarAsync<string>(connection, """SELECT jsonb_agg(to_jsonb(g) ORDER BY "Id")::text FROM climate.climate_goals AS g"""),
         await ScalarAsync<string>(connection, """SELECT jsonb_agg(to_jsonb(s) ORDER BY "Id")::text FROM engineering.engineering_systems AS s"""),
-        await ScalarAsync<string>(connection, """SELECT jsonb_agg(to_jsonb(p) - 'ResourcesReleasedAt' ORDER BY "Id")::text FROM engineering.command_plans AS p"""),
+        await ScalarAsync<string>(connection, """SELECT jsonb_agg(to_jsonb(p) - 'ResourcesReleasedAt' - 'UsesDispatchRecoveryProtocol' ORDER BY "Id")::text FROM engineering.command_plans AS p"""),
         await ScalarAsync<string>(connection, """SELECT jsonb_agg(to_jsonb(s) - 'CommandId' ORDER BY "Id")::text FROM engineering.command_plan_steps AS s""")
     ];
 

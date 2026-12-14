@@ -2,6 +2,8 @@ using System.Text.Json;
 using ClimateHub.Api;
 using ClimateHub.Infrastructure.InternalEvents;
 using ClimateHub.Modules.Commands.Contracts;
+using ClimateHub.Modules.Devices.Contracts;
+using ClimateHub.Modules.Devices.Infrastructure;
 using ClimateHub.Modules.EngineeringSystems.Application;
 using ClimateHub.Modules.EngineeringSystems.Contracts;
 using ClimateHub.Modules.EngineeringSystems.Domain;
@@ -10,6 +12,7 @@ using ClimateHub.Modules.EngineeringSystems.Infrastructure;
 using ClimateHub.Modules.Needs.Infrastructure;
 using ClimateHub.SharedKernel.Primitives;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Testcontainers.PostgreSql;
 
@@ -34,7 +37,7 @@ public class EngineeringCommandTerminalTests : IAsyncLifetime
         services.AddScoped<ResourceManager>();
         services.AddScoped(sp => new CommandPlanExecutor(
             sp.GetRequiredService<ICommandsModule>(), sp.GetRequiredService<ResourceManager>(),
-            sp.GetRequiredService<ICommandPlanRepository>(), null!, null!, sp.GetRequiredService<IServiceScopeFactory>()));
+            sp.GetRequiredService<ICommandPlanRepository>(), null!, sp.GetRequiredService<IServiceScopeFactory>()));
         services.AddScoped<IEngineeringSystemsModule>(sp => new EngineeringSystemsModuleService(
             sp.GetRequiredService<IEngineeringSystemRepository>(), sp.GetRequiredService<ICommandPlanRepository>(),
             null!, sp.GetRequiredService<ResourceManager>(), null!, null!, null!, null!, null!, null!,
@@ -136,6 +139,7 @@ public class EngineeringCommandTerminalTests : IAsyncLifetime
     [InlineData("peer-published", false, 2, 1, false)]
     [InlineData("cancel-raced", true, 2, 2, false)]
     [InlineData("cancel-accepted", false, 2, 2, false)]
+    [InlineData("cancellable-peer", false, 2, 1, false)]
     public async Task RequiredParallelQueueError_AbortsAndReleasesOnlyAfterConfirmedQueuedCancellation(
         string scenario, bool hasFollowingStep, int expectedAttempts, int expectedCancels, bool released)
     {
@@ -147,6 +151,7 @@ public class EngineeringCommandTerminalTests : IAsyncLifetime
         Assert.Equal(expectedAttempts, commands.Attempts.Count);
         Assert.Equal(expectedCancels, commands.CancelAttempts.Count);
         Assert.All(commands.CancelAttempts, id => Assert.Contains(id, commands.Attempts));
+        if (scenario == "cancellable-peer") Assert.Equal(commands.Attempts[1], Assert.Single(commands.CancelAttempts));
 
         await using var scope = provider.CreateAsyncScope();
         var plans = scope.ServiceProvider.GetRequiredService<ICommandPlanRepository>();
@@ -182,42 +187,194 @@ public class EngineeringCommandTerminalTests : IAsyncLifetime
         Assert.Equal(released ? 5 : 20, counters["exhaust_airflow_capacity"]);
     }
 
-    [Fact]
-    public async Task InterruptedParallelDispatch_LeavesAllocatedPlanReservedWithoutReplaying()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SequentialQueueError_DoesNotSendUnconfirmedSafeStopOrRelease(bool secondRequired)
     {
-        var (provider, system, plan, commands) = await SetUpHvacAsync("interrupted", false);
+        var (provider, system, plan, commands) = await SetUpHvacAsync("peer-published", true,
+            executionMode: ExecutionMode.Sequential, secondRequired: secondRequired);
         await using var ownedProvider = provider;
-        await Assert.ThrowsAsync<OperationCanceledException>(() => ExecuteHvacAsync(provider, system, plan));
+        var result = await ExecuteHvacAsync(provider, system, plan);
+
+        Assert.False(result.Success);
+        Assert.Equal(EngineeringErrors.AllocatedDispatchRequiresReconciliation, result.FailureCode);
+        Assert.Equal(2, commands.Attempts.Count);
+        Assert.Empty(commands.CancelAttempts);
 
         await using var scope = provider.CreateAsyncScope();
         var plans = scope.ServiceProvider.GetRequiredService<ICommandPlanRepository>();
+        var stored = Assert.IsType<CommandPlan>(await plans.GetByIdAsync(plan.Id));
+        Assert.Equal(CommandPlanStatus.Failed, stored.Status);
+        Assert.Equal(CommandPlanStepStatus.Skipped, stored.Steps.Single(s => s.Sequence == 2).Status);
+        var executor = scope.ServiceProvider.GetRequiredService<CommandPlanExecutor>();
+        await executor.HandleCommandTerminalEventAsync(stored, commands.Attempts[0], "Succeeded");
+        Assert.Null(stored.ResourcesReleasedAt);
+        var counters = await scope.ServiceProvider.GetRequiredService<EngineeringSystemsDbContext>()
+            .Resources.ToDictionaryAsync(r => r.Code, r => r.Reserved);
+        Assert.Equal(23, counters["supply_airflow_capacity"]);
+        Assert.Equal(20, counters["exhaust_airflow_capacity"]);
+    }
+
+    [Fact]
+    public async Task StandardQueueError_RetainsReservationAfterACommandCouldHavePublished()
+    {
+        var (provider, system, plan, commands) = await SetUpHvacAsync("peer-published", true, addStandardCapacity: true);
+        await using var ownedProvider = provider;
+        await using (var scope = provider.CreateAsyncScope())
+        {
+            var services = scope.ServiceProvider;
+            var storedSystem = (await services.GetRequiredService<IEngineeringSystemRepository>().GetByIdAsync(system.Id))!;
+            var storedPlan = (await services.GetRequiredService<ICommandPlanRepository>().GetByIdAsync(plan.Id))!;
+            var result = await services.GetRequiredService<CommandPlanExecutor>()
+                .ExecuteAsync(storedPlan, RoomId.From(Guid.NewGuid()), storedSystem);
+            Assert.False(result.Success);
+            Assert.Equal(EngineeringErrors.AllocatedDispatchRequiresReconciliation, result.FailureCode);
+        }
+
+        await using var verify = provider.CreateAsyncScope();
+        var db = verify.ServiceProvider.GetRequiredService<EngineeringSystemsDbContext>();
+        var stored = (await verify.ServiceProvider.GetRequiredService<ICommandPlanRepository>().GetByIdAsync(plan.Id))!;
+        Assert.Equal(2, commands.Attempts.Count);
+        Assert.Empty(commands.CancelAttempts);
+        Assert.Equal(CommandPlanStepStatus.Skipped, stored.Steps.Single(s => s.Sequence == 2).Status);
+        Assert.Null(stored.ResourcesReleasedAt);
+        Assert.Equal(20, (await db.Resources.SingleAsync(r => r.Code == "airflow_capacity")).Reserved);
+    }
+
+    [Theory]
+    [InlineData("interrupted")]
+    [InlineData("interrupted-queued")]
+    public async Task InterruptedParallelDispatch_RetainsReservationAndAcceptsLateOutcomeWithoutReplaying(string scenario)
+    {
+        var (provider, system, plan, commands) = await SetUpHvacAsync(scenario, false);
+        await using var ownedProvider = provider;
+        await Assert.ThrowsAsync<OperationCanceledException>(() => ExecuteHvacAsync(provider, system, plan));
+
         var firstCommand = Assert.Single(commands.Attempts);
-        var persisted = (await plans.GetByCommandIdAsync(firstCommand))!;
-        Assert.Equal(CommandPlanStatus.Allocated, persisted.Status);
+        // Use an independent provider with no Commands registration: recovery must not read,
+        // cancel or replay even when an attempted command might still be queued.
+        await using var restarted = RecoveryServices().BuildServiceProvider();
+        var worker = restarted.GetRequiredService<AllocatedDispatchRecoveryWorker>();
+        await worker.ReconcileOnceAsync();
+        await worker.ReconcileOnceAsync();
+
+        await using var scope = provider.CreateAsyncScope();
+        var plans = scope.ServiceProvider.GetRequiredService<ICommandPlanRepository>();
+        var persisted = Assert.IsType<CommandPlan>(await plans.GetByCommandIdAsync(firstCommand));
+        Assert.Equal(CommandPlanStatus.Failed, persisted.Status);
+        Assert.Equal(EngineeringErrors.AllocatedDispatchRequiresReconciliation, persisted.FailureCode);
+        Assert.Equal(CommandPlanStepStatus.Skipped, persisted.Steps.Single(s => s.CommandId is null).Status);
+        Assert.Null(persisted.ResourcesReleasedAt);
+        var executor = scope.ServiceProvider.GetRequiredService<CommandPlanExecutor>();
+        await executor.HandleCommandTerminalEventAsync(persisted, firstCommand, "Failed");
+        await executor.HandleCommandTerminalEventAsync(persisted, firstCommand, "Failed");
+        Assert.Equal(EngineeringErrors.DeviceReportedCommandFailure, persisted.Steps.Single(s => s.CommandId == firstCommand).FailureCode);
+        Assert.False(persisted.HasConfirmedDeviceFailure());
         Assert.Null(persisted.ResourcesReleasedAt);
         var resources = await scope.ServiceProvider.GetRequiredService<EngineeringSystemsDbContext>()
             .Resources.ToDictionaryAsync(r => r.Code, r => r.Reserved);
         Assert.Equal(23, resources["supply_airflow_capacity"]);
         Assert.Equal(20, resources["exhaust_airflow_capacity"]);
-        var executor = scope.ServiceProvider.GetRequiredService<CommandPlanExecutor>();
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            executor.HandleCommandTerminalEventAsync(persisted, firstCommand, "Succeeded"));
         Assert.Single(commands.Attempts);
         Assert.Empty(commands.CancelAttempts);
     }
 
-    private async Task<(ServiceProvider Provider, EngineeringSystem System, CommandPlan Plan, ParallelQueueCommands Commands)>
-        SetUpHvacAsync(string scenario, bool hasFollowingStep)
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecoveryCannotReleaseActivelyWrittenAllocation_AndReleasesOnlyAfterPreSendInterruption(bool interrupted)
     {
-        var commands = new ParallelQueueCommands(scenario);
+        var pause = new PauseAfterAllocation(interrupted);
+        var (provider, system, plan, commands) = await SetUpHvacAsync("success", false, pause);
+        await using var ownedProvider = provider;
+        await using var restarted = RecoveryServices().BuildServiceProvider();
+        var worker = restarted.GetRequiredService<AllocatedDispatchRecoveryWorker>();
+        var legacy = CommandPlan.Create(system.Id, "ventilation", EngineeringCapabilityCodes.IncreaseAirFlow,
+            3, null, null, [new CommandPlanStep("fan", "set", 3)]);
+        legacy.Reserve();
+        legacy.AddResourceAllocation("supply_airflow_capacity", 3);
+        legacy.AddResourceAllocation("exhaust_airflow_capacity", 5);
+        legacy.Allocate();
+        await using (var seed = restarted.CreateAsyncScope())
+            await seed.ServiceProvider.GetRequiredService<ICommandPlanRepository>().AddAsync(legacy);
+
+        var write = ExecuteHvacAsync(provider, system, plan);
+        try
+        {
+            await pause.Allocated.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            await worker.ReconcileOnceAsync();
+            await VerifyStateAsync(CommandPlanStatus.Allocated, null, 23, 20);
+            Assert.Empty(commands.Attempts);
+        }
+        finally
+        {
+            pause.Resume.TrySetResult();
+        }
+
+        if (interrupted)
+        {
+            await Assert.ThrowsAsync<OperationCanceledException>(() => write);
+            await Task.WhenAll(worker.ReconcileOnceAsync(), worker.ReconcileOnceAsync());
+            await worker.ReconcileOnceAsync();
+            await VerifyStateAsync(CommandPlanStatus.Failed, EngineeringErrors.AllocatedDispatchInterruptedBeforeSend, 3, 5);
+            Assert.Empty(commands.Attempts);
+        }
+        else
+        {
+            Assert.True((await write).Success);
+            await worker.ReconcileOnceAsync();
+            await VerifyStateAsync(CommandPlanStatus.Executing, null, 23, 20);
+            Assert.Equal(2, commands.Attempts.Count);
+        }
+        Assert.Empty(commands.CancelAttempts);
+
+        async Task VerifyStateAsync(CommandPlanStatus expected, string? code, int supply, int exhaust)
+        {
+            await using var fresh = restarted.CreateAsyncScope();
+            var plans = fresh.ServiceProvider.GetRequiredService<ICommandPlanRepository>();
+            var stored = Assert.IsType<CommandPlan>(await plans.GetByIdAsync(plan.Id));
+            Assert.Equal(expected, stored.Status);
+            Assert.Equal(code, stored.FailureCode);
+            Assert.Equal(expected == CommandPlanStatus.Failed, stored.ResourcesReleasedAt.HasValue);
+            if (expected == CommandPlanStatus.Failed)
+                Assert.All(stored.Steps, step => Assert.Equal(CommandPlanStepStatus.Skipped, step.Status));
+            var old = Assert.IsType<CommandPlan>(await plans.GetByIdAsync(legacy.Id));
+            Assert.Equal(CommandPlanStatus.Allocated, old.Status);
+            Assert.Null(old.ResourcesReleasedAt);
+            var resources = await fresh.ServiceProvider.GetRequiredService<EngineeringSystemsDbContext>()
+                .Resources.ToDictionaryAsync(r => r.Code, r => r.Reserved);
+            Assert.Equal(supply, resources["supply_airflow_capacity"]);
+            Assert.Equal(exhaust, resources["exhaust_airflow_capacity"]);
+        }
+    }
+
+    private ServiceCollection RecoveryServices(SaveChangesInterceptor? interceptor = null)
+    {
         var services = new ServiceCollection();
-        services.AddDbContext<EngineeringSystemsDbContext>(o => o.UseNpgsql(_postgres.GetConnectionString()));
+        services.AddLogging();
+        services.AddDbContext<EngineeringSystemsDbContext>(o =>
+        {
+            o.UseNpgsql(_postgres.GetConnectionString());
+            if (interceptor is not null) o.AddInterceptors(interceptor);
+        });
         services.AddScoped<ICommandPlanRepository, CommandPlanRepository>();
         services.AddScoped<IEngineeringSystemRepository, EngineeringSystemRepository>();
         services.AddScoped<ResourceManager>();
+        services.AddSingleton<AllocatedDispatchRecoveryWorker>();
+        return services;
+    }
+
+    private async Task<(ServiceProvider Provider, EngineeringSystem System, CommandPlan Plan, ParallelQueueCommands Commands)>
+        SetUpHvacAsync(string scenario, bool hasFollowingStep, SaveChangesInterceptor? interceptor = null,
+            ExecutionMode executionMode = ExecutionMode.Parallel, bool secondRequired = true, bool addStandardCapacity = false)
+    {
+        var commands = new ParallelQueueCommands(scenario);
+        var services = RecoveryServices(interceptor);
         services.AddSingleton<ICommandsModule>(commands);
+        services.AddSingleton<ICapabilityCatalog, CapabilityCatalogService>();
         services.AddScoped(sp => new CommandPlanExecutor(commands, sp.GetRequiredService<ResourceManager>(),
-            sp.GetRequiredService<ICommandPlanRepository>(), null!, new HvacSafeStopPlanner(),
+            sp.GetRequiredService<ICommandPlanRepository>(), null!,
             sp.GetRequiredService<IServiceScopeFactory>()));
         var provider = services.BuildServiceProvider();
         var system = EngineeringSystem.Create(BuildingId.From(Guid.NewGuid()), "HVAC", SystemType.Ventilation);
@@ -227,10 +384,12 @@ public class EngineeringCommandTerminalTests : IAsyncLifetime
         exhaust.Reserve(5);
         system.AddResource(supply);
         system.AddResource(exhaust);
+        if (addStandardCapacity) system.AddResource(new EngineeringResource("airflow_capacity", 100));
         var steps = new List<CommandPlanStep>
         {
-            new("control.fan-speed", "set", 15, deviceId: Guid.NewGuid(), sequence: 0, executionMode: ExecutionMode.Parallel),
-            new("control.fan-speed", "set", 20, deviceId: Guid.NewGuid(), sequence: 1, executionMode: ExecutionMode.Parallel)
+            new(scenario == "cancellable-peer" ? "control.damper-position" : "control.fan-speed",
+                "set", 15, deviceId: Guid.NewGuid(), sequence: 0, executionMode: executionMode),
+            new("control.fan-speed", "set", 20, deviceId: Guid.NewGuid(), sequence: 1, executionMode: executionMode, required: secondRequired)
         };
         if (hasFollowingStep)
             steps.Add(new CommandPlanStep("control.damper-position", "set", 25, deviceId: Guid.NewGuid(), sequence: 2));
@@ -241,6 +400,25 @@ public class EngineeringCommandTerminalTests : IAsyncLifetime
         await scope.ServiceProvider.GetRequiredService<IEngineeringSystemRepository>().AddAsync(system);
         await scope.ServiceProvider.GetRequiredService<ICommandPlanRepository>().AddAsync(plan);
         return (provider, system, plan, commands);
+    }
+
+    private sealed class PauseAfterAllocation(bool interrupted) : SaveChangesInterceptor
+    {
+        public TaskCompletionSource Allocated { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<int> SavedChangesAsync(SaveChangesCompletedEventData data, int result,
+            CancellationToken ct = default)
+        {
+            if (data.Context!.ChangeTracker.Entries<CommandPlan>().Any(e =>
+                    e.Entity is { Status: CommandPlanStatus.Allocated, UsesDispatchRecoveryProtocol: true })
+                && Allocated.TrySetResult())
+            {
+                await Resume.Task.WaitAsync(ct);
+                if (interrupted) throw new OperationCanceledException();
+            }
+            return result;
+        }
     }
 
     private static async Task<ExecutionResult> ExecuteHvacAsync(ServiceProvider provider, EngineeringSystem system, CommandPlan plan)
@@ -264,9 +442,10 @@ public class EngineeringCommandTerminalTests : IAsyncLifetime
         {
             var id = Assert.IsType<Guid>(request.RequestedCommandId);
             Attempts.Add(id);
-            if (scenario == "interrupted") throw new OperationCanceledException();
-            var fails = Attempts.Count == (scenario == "first-missing" ? 1 : 2);
-            if (!fails || scenario is "second-queued" or "peer-published" or "cancel-raced" or "cancel-accepted")
+            if (scenario == "interrupted-queued") _statuses[id] = "Queued";
+            if (scenario is "interrupted" or "interrupted-queued") throw new OperationCanceledException();
+            var fails = scenario != "success" && Attempts.Count == (scenario == "first-missing" ? 1 : 2);
+            if (!fails || scenario is "second-queued" or "peer-published" or "cancel-raced" or "cancel-accepted" or "cancellable-peer")
                 _statuses[id] = Attempts.Count == 1 && scenario == "peer-published" ? "Published" : "Queued";
             if (fails) throw new InvalidOperationException("Injected queue failure");
             return Task.FromResult(new CreateCommandResultDto(new CommandIdDto(id), "Queued"));

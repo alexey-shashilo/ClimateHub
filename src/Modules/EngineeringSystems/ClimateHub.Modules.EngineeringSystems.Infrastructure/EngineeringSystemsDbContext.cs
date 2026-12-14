@@ -1,9 +1,12 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
 using ClimateHub.Modules.EngineeringSystems.Domain;
 using ClimateHub.Modules.EngineeringSystems.Domain.Humidification;
 using ClimateHub.Modules.EngineeringSystems.Domain.Repositories;
 using ClimateHub.Modules.EngineeringSystems.Domain.Thermal;
 using ClimateHub.SharedKernel.Primitives;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace ClimateHub.Modules.EngineeringSystems.Infrastructure;
 
@@ -555,6 +558,46 @@ public class CommandPlanRepository(EngineeringSystemsDbContext ctx) : ICommandPl
                  || x.Status == Domain.CommandPlanStatus.Executing
                  || x.Status == Domain.CommandPlanStatus.WaitingForCommands)
             .ToListAsync(ct);
+
+    public async Task<IReadOnlyCollection<Guid>> GetRecoverableAllocatedIdsAsync(CancellationToken ct = default)
+        => await ctx.CommandPlans.Where(x => x.Status == CommandPlanStatus.Allocated && x.UsesDispatchRecoveryProtocol)
+            .Select(x => x.Id).ToListAsync(ct);
+
+    public async Task<IAsyncDisposable?> TryAcquireDispatchLockAsync(Guid id, CancellationToken ct = default)
+    {
+        // Keep this transaction on a separate connection so each dispatch intent can commit
+        // and be visible before the Commands module is called.
+        var connection = new NpgsqlConnection(ctx.Database.GetConnectionString());
+        try
+        {
+            await connection.OpenAsync(ct);
+            var transaction = await connection.BeginTransactionAsync(ct);
+            await using var command = new NpgsqlCommand("SELECT pg_try_advisory_xact_lock($1)", connection, transaction);
+            var lockKey = BinaryPrimitives.ReadInt64LittleEndian(SHA256.HashData(id.ToByteArray()));
+            command.Parameters.Add(new NpgsqlParameter<long> { TypedValue = lockKey });
+            if (await command.ExecuteScalarAsync(ct) is true)
+                return new DispatchLock(connection, transaction);
+
+            await transaction.DisposeAsync();
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+
+        await connection.DisposeAsync();
+        return null;
+    }
+
+    private sealed class DispatchLock(NpgsqlConnection connection, NpgsqlTransaction transaction) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            try { await transaction.DisposeAsync(); }
+            finally { await connection.DisposeAsync(); }
+        }
+    }
 
     public async Task AddAsync(CommandPlan plan, CancellationToken ct = default)
     {
