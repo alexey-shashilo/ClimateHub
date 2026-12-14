@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using MQTTnet;
 using MQTTnet.Protocol;
+using Npgsql;
 
 namespace ClimateHub.EndToEndTests;
 
@@ -21,13 +22,35 @@ public class EndToEndScenario : IClassFixture<EndToEndFixture>
     }
 
     [Theory]
-    [InlineData(ActuatorMode.DuplicateAck, "Succeeded")]
-    [InlineData(ActuatorMode.Rejected, "Failed")]
-    public async Task QueuedCommand_ReachesDeviceAndPersistsTerminalResult(ActuatorMode mode, string expectedStatus)
+    [InlineData(ActuatorMode.DuplicateAck, "Succeeded", false)]
+    [InlineData(ActuatorMode.Rejected, "Failed", false)]
+    [InlineData(ActuatorMode.Successful, "Succeeded", true)]
+    public async Task QueuedCommand_ReachesDeviceAndPersistsTerminalResult(ActuatorMode mode, string expectedStatus, bool interruptCommit)
     {
         var (buildingId, _, roomId, deviceId) = await SetupBuildingInfrastructure();
         await using var actuator = new TestActuatorRuntime(_fixture.MqttHost, _fixture.MqttPort, buildingId, deviceId, mode);
         await actuator.StartAsync();
+
+        await using var db = new NpgsqlConnection(_fixture.PostgresConnectionString);
+        await db.OpenAsync();
+        if (interruptCommit)
+        {
+            // Sequence increments survive rollback, letting the test observe the failed persistence attempt.
+            await using var inject = new NpgsqlCommand("""
+                CREATE SEQUENCE platform.test_terminal_attempt;
+                CREATE FUNCTION platform.test_reject_terminal() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NEW."EventType" = 'command.terminal' THEN
+                        PERFORM nextval('platform.test_terminal_attempt');
+                        RAISE EXCEPTION 'test terminal persistence failure';
+                    END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER test_reject_terminal BEFORE INSERT ON platform.internal_event_outbox
+                    FOR EACH ROW EXECUTE FUNCTION platform.test_reject_terminal();
+                """, db);
+            await inject.ExecuteNonQueryAsync();
+        }
 
         using var created = await _http.PostAsJsonAsync("/api/v1/commands", new
         {
@@ -41,6 +64,29 @@ public class EndToEndScenario : IClassFixture<EndToEndFixture>
         created.EnsureSuccessStatusCode();
         var commandId = (await created.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("commandId").GetString();
         await actuator.CommandReceived.Task.WaitAsync(TimeSpan.FromSeconds(15));
+
+        if (interruptCommit)
+        {
+            try
+            {
+                Assert.True(await TestPolling.EventuallyTrueAsync(async () =>
+                {
+                    await using var attempted = new NpgsqlCommand("SELECT is_called FROM platform.test_terminal_attempt", db);
+                    return await attempted.ExecuteScalarAsync() is true;
+                }, TimeSpan.FromSeconds(15)));
+                var beforeRetry = await _http.GetFromJsonAsync<JsonElement>($"/api/v1/commands/{commandId}");
+                Assert.NotEqual(expectedStatus, beforeRetry.GetProperty("status").GetString());
+            }
+            finally
+            {
+                await using var remove = new NpgsqlCommand("""
+                    DROP TRIGGER test_reject_terminal ON platform.internal_event_outbox;
+                    DROP FUNCTION platform.test_reject_terminal();
+                    DROP SEQUENCE platform.test_terminal_attempt;
+                    """, db);
+                await remove.ExecuteNonQueryAsync();
+            }
+        }
 
         var terminal = await TestPolling.EventuallyTrueAsync(async () =>
         {

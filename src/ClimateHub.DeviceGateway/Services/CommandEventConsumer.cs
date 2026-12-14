@@ -65,55 +65,45 @@ public class CommandEventConsumer
         if (command.BuildingId.Value != buildingId || command.DeviceId.Value != deviceId) return;
         if (CommandTransitions.IsTerminal(command.Status)) return;
 
-        try
+        switch (eventType)
         {
-            switch (eventType)
+            case "ack":
+                if (command.Status == CommandStatus.Published) command.Acknowledge();
+                break;
+            case "progress":
+                if (command.Status is CommandStatus.Published or CommandStatus.Acknowledged)
+                    command.StartExecution();
+                break;
+            case "result":
+                await HandleResultAsync(command, envelope, stateRepo, ct);
+                break;
+            case "error" when CommandTransitions.IsValid(command.Status, CommandStatus.Failed):
+                var errCode = GetString(envelope.Payload, "errorCode", 100) ?? "UNKNOWN_ERROR";
+                var errMsg = GetString(envelope.Payload, "errorMessage", 500) ?? "";
+                command.CompleteWithFailure(errCode, errMsg);
+                break;
+        }
+
+        await db.SaveChangesAsync(ct);
+        await inboxRepo.MarkProcessedAsync("mqtt", envelope.MessageId, commandId, eventType, ct);
+        if (CommandTransitions.IsTerminal(command.Status))
+            await CommandTerminalEvents.EnqueueAsync(scope.ServiceProvider, tx, command, ct);
+        await tx.CommitAsync(ct);
+
+        if (command.RoomId is { } roomId)
+            eventBus?.Publish(new EnvironmentUpdatedEvent
             {
-                case "ack":
-                    if (command.Status == CommandStatus.Published) command.Acknowledge();
-                    break;
-                case "progress":
-                    // Progress doesn't change status if already in executing
-                    if (command.Status is CommandStatus.Published or CommandStatus.Acknowledged)
-                        command.StartExecution();
-                    _logger.LogInformation("Command {CommandId} progress", commandId);
-                    break;
-                case "result":
-                    await HandleResultAsync(command, envelope, stateRepo, ct);
-                    break;
-                case "error":
-                    var errCode = GetString(envelope.Payload, "errorCode", 100) ?? "UNKNOWN_ERROR";
-                    var errMsg = GetString(envelope.Payload, "errorMessage", 500) ?? "";
-                    command.CompleteWithFailure(errCode, errMsg);
-                    break;
-            }
-
-            await db.SaveChangesAsync(ct);
-            await inboxRepo.MarkProcessedAsync("mqtt", envelope.MessageId, commandId, eventType, ct);
-            if (CommandTransitions.IsTerminal(command.Status))
-                await CommandTerminalEvents.EnqueueAsync(scope.ServiceProvider, tx, command, ct);
-            await tx.CommitAsync(ct);
-
-            // Publish the SSE event
-            if (command.RoomId is { } roomId)
-                eventBus?.Publish(new EnvironmentUpdatedEvent
-                {
-                    RoomId = roomId,
-                    Timestamp = DateTimeOffset.UtcNow,
-                    EventType = $"command.{command.Status.ToString().ToLowerInvariant()}"
-                });
-        }
-        catch (InvalidOperationException ex)
-        {
-            _logger.LogWarning(ex, "Invalid transition for command {CommandId} status {Status}", commandId, command.Status);
-        }
+                RoomId = roomId,
+                Timestamp = DateTimeOffset.UtcNow,
+                EventType = $"command.{command.Status.ToString().ToLowerInvariant()}"
+            });
     }
 
     private static async Task HandleResultAsync(Command command, CommandEventEnvelope envelope,
         IDeviceCapabilityStateRepository stateRepo, CancellationToken ct)
     {
         var status = GetString(envelope.Payload, "status", 30);
-        if (status == "succeeded")
+        if (status == "succeeded" && CommandTransitions.IsValid(command.Status, CommandStatus.Succeeded))
         {
             command.CompleteSuccessfully();
             // Update reported state
@@ -129,7 +119,7 @@ public class CommandEventConsumer
         {
             command.Cancel();
         }
-        else if (status is "failed" or "rejected")
+        else if (status is "failed" or "rejected" && CommandTransitions.IsValid(command.Status, CommandStatus.Failed))
         {
             var errCode = GetString(envelope.Payload, "errorCode", 100) ?? "EXECUTION_FAILED";
             var errMsg = GetString(envelope.Payload, "errorMessage", 500) ?? "";

@@ -19,6 +19,7 @@ public static class EngineeringErrors
     public const string CommandPlanNotFound = "COMMAND_PLAN_NOT_FOUND";
     public const string CommandPlanAlreadyTerminal = "COMMAND_PLAN_ALREADY_TERMINAL";
     public const string CommandPlanExecutionFailed = "COMMAND_PLAN_EXECUTION_FAILED";
+    public const string HvacParallelDispatchRequiresReconciliation = "HVAC_PARALLEL_DISPATCH_REQUIRES_MANUAL_RECONCILIATION";
     public const string DeviceReportedCommandFailure = "DEVICE_REPORTED_COMMAND_FAILURE";
     public const string CommandPlanCannotBeCancelled = "COMMAND_PLAN_CANNOT_BE_CANCELLED";
     public const string ConcurrencyConflict = "ENGINEERING_CONCURRENCY_CONFLICT";

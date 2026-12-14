@@ -3,6 +3,7 @@ using ClimateHub.Modules.Devices.Contracts;
 using ClimateHub.Modules.EngineeringSystems.Domain;
 using ClimateHub.Modules.EngineeringSystems.Domain.Repositories;
 using ClimateHub.SharedKernel.Primitives;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace ClimateHub.Modules.EngineeringSystems.Application;
 
@@ -111,17 +112,20 @@ public class CommandPlanExecutor
     private readonly ICommandPlanRepository _planRepo;
     private readonly EngineeringDeviceSelector _deviceSelector;
     private readonly HvacSafeStopPlanner _safeStopPlanner;
+    private readonly IServiceScopeFactory _scopeFactory;
 
     public CommandPlanExecutor(
         ICommandsModule commandsModule,
         ResourceManager resourceManager,
         ICommandPlanRepository planRepo,
         EngineeringDeviceSelector deviceSelector,
-        HvacSafeStopPlanner safeStopPlanner)
+        HvacSafeStopPlanner safeStopPlanner,
+        IServiceScopeFactory scopeFactory)
     {
         _commandsModule = commandsModule; _resourceManager = resourceManager;
         _planRepo = planRepo;
         _deviceSelector = deviceSelector; _safeStopPlanner = safeStopPlanner;
+        _scopeFactory = scopeFactory;
     }
 
     public async Task<ExecutionResult> ExecuteAsync(CommandPlan plan, RoomId roomId,
@@ -200,7 +204,8 @@ public class CommandPlanExecutor
             throw new InvalidOperationException($"Command plan {plan.Id} is still dispatching commands.");
 
         if (!plan.ApplyCommandTerminal(commandId, commandStatus)) return;
-        if (plan.IsTerminal)
+        // A terminal command result does not prove that a previously published output is off.
+        if (plan.IsTerminal && plan.FailureCode != EngineeringErrors.HvacParallelDispatchRequiresReconciliation)
             await _resourceManager.ReleaseAsync(plan, ct);
         else
             await _planRepo.UpdateAsync(plan, ct);
@@ -251,7 +256,6 @@ public class CommandPlanExecutor
 
         var commands = new List<CommandIdDto>();
         var currentParallelGroup = new List<CommandPlanStep>();
-        ExecutionMode? currentMode = null;
 
         foreach (var step in plan.Steps.OrderBy(s => s.Sequence))
         {
@@ -279,16 +283,14 @@ public class CommandPlanExecutor
             if (step.ExecutionMode == ExecutionMode.Parallel)
             {
                 currentParallelGroup.Add(step);
-                currentMode = ExecutionMode.Parallel;
                 continue;
             }
 
-            if (currentMode == ExecutionMode.Parallel && currentParallelGroup.Count > 0)
+            if (currentParallelGroup.Count > 0)
             {
-                var groupResult = await ExecuteParallelGroupAsync(currentParallelGroup, plan, system, roomId, ct);
-                commands.AddRange(groupResult);
+                var failure = await ExecuteParallelGroupAsync(currentParallelGroup, plan, system, roomId, commands, ct);
+                if (failure is not null) return failure;
                 currentParallelGroup.Clear();
-                currentMode = null;
             }
 
             var cmdResult = await ExecuteSingleStepAsync(step, plan, system, roomId, ct);
@@ -307,10 +309,10 @@ public class CommandPlanExecutor
             commands.Add(cmdResult.Value);
         }
 
-        if (currentMode == ExecutionMode.Parallel && currentParallelGroup.Count > 0)
+        if (currentParallelGroup.Count > 0)
         {
-            var groupResult = await ExecuteParallelGroupAsync(currentParallelGroup, plan, system, roomId, ct);
-            commands.AddRange(groupResult);
+            var failure = await ExecuteParallelGroupAsync(currentParallelGroup, plan, system, roomId, commands, ct);
+            if (failure is not null) return failure;
         }
 
         await FinishDispatchAsync(plan, ct);
@@ -335,20 +337,76 @@ public class CommandPlanExecutor
         return commandId;
     }
 
-    private async Task<List<CommandIdDto>> ExecuteParallelGroupAsync(
+    private async Task<ExecutionResult?> ExecuteParallelGroupAsync(
         List<CommandPlanStep> steps, CommandPlan plan, EngineeringSystem system,
-        RoomId roomId, CancellationToken ct)
+        RoomId roomId, List<CommandIdDto> commands, CancellationToken ct)
     {
         // Executed sequentially on purpose: each step persists the aggregate via the same scoped
         // DbContext, and overlapping SaveChanges/UpdateAsync calls would raise
         // "A second operation was started on this context instance".
-        var results = new List<CommandIdDto>();
         foreach (var step in steps)
         {
-            var r = await ExecuteSingleStepAsync(step, plan, system, roomId, ct);
-            if (r.HasValue) results.Add(r.Value);
+            var command = await ExecuteSingleStepAsync(step, plan, system, roomId, ct);
+            if (command.HasValue)
+                commands.Add(command.Value);
+            else if (step.Required)
+                return await AbortHvacParallelDispatchAsync(plan, step, commands, ct);
         }
-        return results;
+        return null;
+    }
+
+    private async Task<ExecutionResult> AbortHvacParallelDispatchAsync(CommandPlan plan, CommandPlanStep failedStep,
+        List<CommandIdDto> commands, CancellationToken ct)
+    {
+        var requiresReconciliation = false;
+        foreach (var step in plan.Steps)
+        {
+            if (step.CommandId is { } id)
+            {
+                // Include the failing attempt: CreateAsync can throw after committing its command.
+                var prevented = await TryPreventQueuedDispatchAsync(new CommandIdDto(id), ct);
+                requiresReconciliation |= !prevented;
+                if (prevented && !step.IsTerminal) step.Cancel();
+            }
+            else if (!step.IsTerminal)
+            {
+                step.Skip();
+            }
+        }
+
+        var failureCode = requiresReconciliation
+            ? EngineeringErrors.HvacParallelDispatchRequiresReconciliation
+            : $"STEP_FAILED_AT_SEQUENCE_{failedStep.Sequence}";
+        plan.Fail(failureCode);
+        if (requiresReconciliation)
+            await _planRepo.UpdateAsync(plan, ct);
+        else
+            await _resourceManager.ReleaseAsync(plan, ct);
+
+        return new ExecutionResult(false, failureCode, commands);
+    }
+
+    private async Task<bool> TryPreventQueuedDispatchAsync(CommandIdDto id, CancellationToken ct)
+    {
+        try
+        {
+            // A failed Commands transaction can leave tracked changes behind. Inspect committed
+            // state and cancel in a fresh scope per command, even when another cancellation fails.
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var commands = scope.ServiceProvider.GetRequiredService<ICommandsModule>();
+            var status = await commands.GetStatusAsync(id, ct);
+            // A missing row after an exception does not prove a failed commit could not land.
+            if (status?.Status != "Queued") return false;
+
+            var result = await commands.CancelAsync(id, ct);
+            return result.Success && (await commands.GetStatusAsync(id, ct))?.Status == "Cancelled";
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            // Do not queue a compensating setpoint: it can race with a published command/retry.
+            Console.WriteLine($"EXEC-DIAG: queue cancellation could not be confirmed command={id} error={ex.GetType().Name}");
+            return false;
+        }
     }
 
     private async Task<CommandIdDto?> ExecuteSingleStepAsync(
