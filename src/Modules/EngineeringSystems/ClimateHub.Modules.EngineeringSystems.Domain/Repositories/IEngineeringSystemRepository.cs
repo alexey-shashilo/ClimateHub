@@ -23,6 +23,8 @@ public interface ICommandPlanRepository
     Task<CommandPlan?> GetByCommandIdAsync(Guid commandId, CancellationToken ct = default);
     Task<IReadOnlyCollection<CommandPlan>> GetBySystemAsync(EngineeringSystemId systemId, CancellationToken ct = default);
     Task<IReadOnlyCollection<CommandPlan>> GetActiveAsync(CancellationToken ct = default);
+    Task<IReadOnlyCollection<Guid>> GetRecoverableAllocatedIdsAsync(CancellationToken ct = default);
+    Task<IAsyncDisposable?> TryAcquireDispatchLockAsync(Guid id, CancellationToken ct = default);
     Task AddAsync(CommandPlan plan, CancellationToken ct = default);
     Task UpdateAsync(CommandPlan plan, CancellationToken ct = default);
 }

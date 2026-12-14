@@ -7,6 +7,7 @@ using ClimateHub.Infrastructure.InternalEvents;
 using ClimateHub.Modules.Building.Domain.Repositories;
 using ClimateHub.Modules.IAM.Domain;
 using ClimateHub.SharedKernel.Primitives;
+using Microsoft.AspNetCore.Authentication;
 
 namespace ClimateHub.Api.Endpoints;
 
@@ -66,8 +67,17 @@ public static class SseEndpoints
             resumeId = id;
         }
 
+        // JwtBearer populates ExpiresUtc from the validated token's lifetime.
+        var authentication = await context.AuthenticateAsync();
+        var expiresAt = authentication.Properties?.ExpiresUtc;
+        var remaining = expiresAt - DateTimeOffset.UtcNow;
+        if (!authentication.Succeeded || remaining <= TimeSpan.Zero)
+            return Results.Unauthorized();
+
         var applicationStopping = context.RequestServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(requestAborted, applicationStopping);
+        if (remaining.HasValue)
+            lifetime.CancelAfter(remaining.Value);
         var ct = lifetime.Token;
         var response = context.Response;
         try
@@ -79,10 +89,15 @@ public static class SseEndpoints
                 cursor = Math.Min(resumeId ?? head, head);
             }
 
+            if (expiresAt <= DateTimeOffset.UtcNow)
+                return Results.Unauthorized();
+
             response.ContentType = "text/event-stream";
             response.Headers.CacheControl = "no-cache, no-store";
             response.Headers["X-Accel-Buffering"] = "no";
-            await response.WriteAsync(": connected\n\n", ct);
+            // Give new clients the exact live cursor without dispatching a domain event.
+            await response.WriteAsync(resumeId.HasValue ? ": connected\n\n" :
+                $": connected\nid: {cursor.ToString(CultureInfo.InvariantCulture)}\n\n", ct);
             var lastWrite = Stopwatch.GetTimestamp();
 
             while (!ct.IsCancellationRequested)
@@ -112,6 +127,8 @@ public static class SseEndpoints
 
                 foreach (var evt in events)
                 {
+                    if (expiresAt <= DateTimeOffset.UtcNow)
+                        return Results.Empty;
                     await response.WriteAsync(FormatEvent(evt, grouped: roomId is null), ct);
                 }
 
@@ -130,7 +147,7 @@ public static class SseEndpoints
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (IOException) when (ct.IsCancellationRequested) { }
 
-        return Results.Empty;
+        return !response.HasStarted && expiresAt <= DateTimeOffset.UtcNow ? Results.Unauthorized() : Results.Empty;
     }
 
     private static string FormatEvent(SseStreamEvent evt, bool grouped)

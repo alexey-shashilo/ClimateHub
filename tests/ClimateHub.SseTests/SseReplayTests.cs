@@ -1,5 +1,7 @@
 using System.Globalization;
+using System.IdentityModel.Tokens.Jwt;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Security.Claims;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -13,12 +15,14 @@ using ClimateHub.SharedKernel.Primitives;
 using DotNet.Testcontainers.Builders;
 using DotNet.Testcontainers.Containers;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Tokens;
 
 namespace ClimateHub.SseTests;
 
@@ -26,6 +30,9 @@ namespace ClimateHub.SseTests;
 public class SseReplayTests : IAsyncLifetime
 {
     private const string All = "/api/v1/events/all";
+    private const string TokenAudience = "sse-test-api";
+    private const string TokenIssuer = "sse-test-issuer";
+    private static readonly SymmetricSecurityKey SigningKey = new(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
     private static readonly Guid UserId = Guid.NewGuid();
     private readonly IContainer _postgres = new ContainerBuilder()
         .WithImage("postgres:17-alpine")
@@ -53,7 +60,22 @@ public class SseReplayTests : IAsyncLifetime
         var builder = WebApplication.CreateBuilder();
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         builder.WebHost.UseKestrel().UseUrls("http://127.0.0.1:0");
-        builder.Services.AddAuthentication("Test").AddScheme<AuthenticationSchemeOptions, TestAuth>("Test", _ => { });
+        builder.Services.AddAuthentication("Test")
+            .AddScheme<AuthenticationSchemeOptions, TestAuth>("Test", options =>
+                options.ForwardDefaultSelector = context => context.Request.Headers.Authorization.Count > 0
+                    ? JwtBearerDefaults.AuthenticationScheme : null)
+            .AddJwtBearer(options =>
+            {
+                options.MapInboundClaims = false;
+                options.TokenValidationParameters = new TokenValidationParameters
+                {
+                    ValidAudience = TokenAudience,
+                    ValidIssuer = TokenIssuer,
+                    IssuerSigningKey = SigningKey,
+                    ValidateIssuerSigningKey = true,
+                    ClockSkew = TimeSpan.Zero
+                };
+            });
         builder.Services.AddAuthorization();
         builder.Services.AddClimateHubRateLimiting();
         builder.Services.AddDbContext<InternalEventsDbContext>(options => options.UseNpgsql(connectionString));
@@ -90,13 +112,13 @@ public class SseReplayTests : IAsyncLifetime
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = timeout.Token;
-        await AppendAsync("environment.updated", _room.BuildingId.Value, _room.Id.Value, ct);
+        var head = await AppendAsync("environment.updated", _room.BuildingId.Value, _room.Id.Value, ct);
 
         using var response = await OpenAsync(All, ct);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("text/event-stream", response.Content.Headers.ContentType?.MediaType);
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(ct));
-        Assert.Equal(": connected", await reader.ReadLineAsync(ct));
+        Assert.Equal(head, await ReadCheckpointAsync(reader, ct));
 
         // No API service scope or in-memory bus is used by this producer.
         await using var producerDb = new InternalEventsDbContext(_dbOptions);
@@ -120,6 +142,49 @@ public class SseReplayTests : IAsyncLifetime
         var command = await ReadEventAsync(reader, ct);
         Assert.Equal("command", command.Name);
         Assert.True(command.Id > evt.Id);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InitialCheckpointResumesEventsAfterAConnectionWithNoDeliveredEvents(bool hasHistory)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        var head = hasHistory ? await AppendAsync("environment.updated", _room.BuildingId.Value, _room.Id.Value, ct) : 0;
+        long checkpoint;
+        using (var first = await OpenAsync(All, ct))
+        using (var reader = new StreamReader(await first.Content.ReadAsStreamAsync(ct)))
+            checkpoint = await ReadCheckpointAsync(reader, ct);
+        Assert.Equal(head, checkpoint);
+
+        var next = await AppendAsync("environment.state.changed", _room.BuildingId.Value, _room.Id.Value, ct);
+        using var resumed = await OpenAsync(All, ct, checkpoint.ToString(CultureInfo.InvariantCulture));
+        using var resumedReader = new StreamReader(await resumed.Content.ReadAsStreamAsync(ct));
+        Assert.Equal(next, (await ReadEventAsync(resumedReader, ct)).Id);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StreamCompletesAtValidatedAccessTokenExpiration(bool roomStream)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        var expires = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 5);
+        var jwt = new JwtSecurityToken(TokenIssuer, TokenAudience,
+            [new(ClaimTypes.NameIdentifier, UserId.ToString()), new("permission", "sse_subscribe")],
+            expires: expires.UtcDateTime, signingCredentials: new SigningCredentials(SigningKey, SecurityAlgorithms.HmacSha256));
+        var path = roomStream ? $"/api/v1/events/environment/{_room.Id.Value}" : All;
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", new JwtSecurityTokenHandler().WriteToken(jwt));
+        using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(ct));
+        Assert.Equal(0, await ReadCheckpointAsync(reader, ct));
+
+        Assert.Null(await reader.ReadLineAsync(ct));
+        Assert.InRange(DateTimeOffset.UtcNow, expires.AddMilliseconds(-100), expires.AddSeconds(3));
     }
 
     [Fact]
@@ -171,8 +236,7 @@ public class SseReplayTests : IAsyncLifetime
         using var response = await OpenAsync($"/api/v1/events/environment/{_room.Id.Value}", ct);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(ct));
-        Assert.Equal(": connected", await reader.ReadLineAsync(ct));
-        Assert.Equal("", await reader.ReadLineAsync(ct));
+        Assert.Equal(0, await ReadCheckpointAsync(reader, ct));
 
         await _app.Services.GetRequiredService<IBuildingAccessGrantRepository>()
             .RemoveAsync(UserId, _room.BuildingId.Value, ct);
@@ -220,6 +284,15 @@ public class SseReplayTests : IAsyncLifetime
         if (lastId is not null)
             request.Headers.Add("Last-Event-ID", lastId);
         return await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+    }
+
+    private static async Task<long> ReadCheckpointAsync(StreamReader reader, CancellationToken ct)
+    {
+        Assert.Equal(": connected", await reader.ReadLineAsync(ct));
+        var line = await reader.ReadLineAsync(ct);
+        Assert.StartsWith("id: ", line);
+        Assert.Equal("", await reader.ReadLineAsync(ct));
+        return long.Parse(line![4..], CultureInfo.InvariantCulture);
     }
 
     private static async Task<(long Id, string Name, JsonElement Payload)> ReadEventAsync(StreamReader reader, CancellationToken ct)

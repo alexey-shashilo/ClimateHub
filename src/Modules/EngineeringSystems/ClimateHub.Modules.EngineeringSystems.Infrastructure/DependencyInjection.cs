@@ -32,6 +32,7 @@ public static class DependencyInjection
         services.AddScoped<ResourceManager>();
         services.AddScoped<EngineeringDeviceSelector>();
         services.AddScoped<CommandPlanExecutor>();
+        services.AddHostedService<AllocatedDispatchRecoveryWorker>();
 
         // Capability family resolver
         services.AddSingleton<IEngineeringCapabilityFamilyResolver, EngineeringCapabilityFamilyResolver>();

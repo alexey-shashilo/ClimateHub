@@ -113,6 +113,9 @@ namespace ClimateHub.Modules.EngineeringSystems.Infrastructure.Migrations
                     b.Property<Guid?>("StrategyStrategyId")
                         .HasColumnType("uuid");
 
+                    b.Property<bool>("UsesDispatchRecoveryProtocol")
+                        .HasColumnType("boolean");
+
                     b.Property<string>("ValueUnit")
                         .HasMaxLength(20)
                         .HasColumnType("character varying(20)");

@@ -111,7 +111,6 @@ public class CommandPlanExecutor
     private readonly ResourceManager _resourceManager;
     private readonly ICommandPlanRepository _planRepo;
     private readonly EngineeringDeviceSelector _deviceSelector;
-    private readonly HvacSafeStopPlanner _safeStopPlanner;
     private readonly IServiceScopeFactory _scopeFactory;
 
     public CommandPlanExecutor(
@@ -119,18 +118,21 @@ public class CommandPlanExecutor
         ResourceManager resourceManager,
         ICommandPlanRepository planRepo,
         EngineeringDeviceSelector deviceSelector,
-        HvacSafeStopPlanner safeStopPlanner,
         IServiceScopeFactory scopeFactory)
     {
         _commandsModule = commandsModule; _resourceManager = resourceManager;
         _planRepo = planRepo;
-        _deviceSelector = deviceSelector; _safeStopPlanner = safeStopPlanner;
+        _deviceSelector = deviceSelector;
         _scopeFactory = scopeFactory;
     }
 
     public async Task<ExecutionResult> ExecuteAsync(CommandPlan plan, RoomId roomId,
         EngineeringSystem system, CancellationToken ct = default)
     {
+        await using var dispatchLock = await _planRepo.TryAcquireDispatchLockAsync(plan.Id, ct);
+        if (dispatchLock is null || plan.Status != CommandPlanStatus.Requested)
+            return new ExecutionResult(false, EngineeringErrors.ConcurrencyConflict);
+
         var reservation = await _resourceManager.ReserveAsync(plan, ct);
         if (!reservation.Success)
         {
@@ -139,21 +141,20 @@ public class CommandPlanExecutor
             return new ExecutionResult(false, reservation.FailureCode);
         }
 
-        plan.Allocate();
+        plan.AllocateForDispatch();
         await _planRepo.UpdateAsync(plan, ct);
 
         var commands = new List<CommandIdDto>();
 
-        foreach (var step in plan.Steps)
+        foreach (var step in plan.Steps.OrderBy(s => s.Sequence))
         {
             if (!string.IsNullOrEmpty(step.DeviceRole))
             {
                 var selection = await _deviceSelector.SelectByRoleAsync(system, step.DeviceRole, step.CapabilityCode, ct);
                 if (!selection.IsSuccess)
                 {
-                    plan.Fail($"{EngineeringErrors.RequiredDeviceNotFound}_{step.DeviceRole}");
-                    await _resourceManager.ReleaseAsync(plan, ct);
-                    return new ExecutionResult(false, selection.FailureCode);
+                    return await AbortAllocatedDispatchAsync(plan,
+                        $"{EngineeringErrors.RequiredDeviceNotFound}_{step.DeviceRole}", ct);
                 }
                 step.DeviceId = selection.DeviceId!.Value.Value;
             }
@@ -187,9 +188,7 @@ public class CommandPlanExecutor
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 step.Fail(ex.GetType().Name);
-                plan.Fail($"COMMAND_CREATION_FAILED_{ex.GetType().Name}");
-                await _resourceManager.ReleaseAsync(plan, ct);
-                return new ExecutionResult(false, ex.Message);
+                return await AbortAllocatedDispatchAsync(plan, EngineeringErrors.CommandPlanExecutionFailed, ct);
             }
         }
 
@@ -205,7 +204,7 @@ public class CommandPlanExecutor
 
         if (!plan.ApplyCommandTerminal(commandId, commandStatus)) return;
         // A terminal command result does not prove that a previously published output is off.
-        if (plan.IsTerminal && plan.FailureCode != EngineeringErrors.HvacParallelDispatchRequiresReconciliation)
+        if (plan.IsTerminal && !plan.RequiresDispatchReconciliation)
             await _resourceManager.ReleaseAsync(plan, ct);
         else
             await _planRepo.UpdateAsync(plan, ct);
@@ -215,6 +214,10 @@ public class CommandPlanExecutor
         EngineeringSystem system, VentilationCommandPlanDefinition hvacPlan,
         CancellationToken ct = default)
     {
+        await using var dispatchLock = await _planRepo.TryAcquireDispatchLockAsync(plan.Id, ct);
+        if (dispatchLock is null || plan.Status != CommandPlanStatus.Requested)
+            return new ExecutionResult(false, EngineeringErrors.ConcurrencyConflict);
+
         var supplyCode = system.GetResource("supply_airflow_capacity") is not null
             ? "supply_airflow_capacity" : "airflow_capacity";
         var exhaustCode = system.GetResource("exhaust_airflow_capacity") is not null
@@ -251,7 +254,7 @@ public class CommandPlanExecutor
         // Without Reserve() the subsequent Allocate() would be an invalid transition and the
         // plan would never reach Executing, so no command would ever be dispatched.
         plan.Reserve();
-        plan.Allocate();
+        plan.AllocateForDispatch();
         await _planRepo.UpdateAsync(plan, ct);
 
         var commands = new List<CommandIdDto>();
@@ -272,10 +275,8 @@ public class CommandPlanExecutor
                         await _planRepo.UpdateAsync(plan, ct);
                         continue;
                     }
-                    await ExecuteSafeStopAsync(plan, system, ct);
-                    plan.Fail($"{EngineeringErrors.RequiredDeviceNotFound}_{step.DeviceRole}");
-                    await _resourceManager.ReleaseAsync(plan, ct);
-                    return new ExecutionResult(false, selection.FailureCode);
+                    return await AbortAllocatedDispatchAsync(plan,
+                        $"{EngineeringErrors.RequiredDeviceNotFound}_{step.DeviceRole}", ct);
                 }
                 step.DeviceId = selection.DeviceId!.Value.Value;
             }
@@ -296,15 +297,7 @@ public class CommandPlanExecutor
             var cmdResult = await ExecuteSingleStepAsync(step, plan, system, roomId, ct);
             if (cmdResult is null)
             {
-                if (!step.Required)
-                {
-                    await _planRepo.UpdateAsync(plan, ct);
-                    continue;
-                }
-                await ExecuteSafeStopAsync(plan, system, ct);
-                plan.Fail($"STEP_FAILED_AT_SEQUENCE_{step.Sequence}");
-                await _resourceManager.ReleaseAsync(plan, ct);
-                return new ExecutionResult(false, step.FailureCode);
+                return await AbortAllocatedDispatchAsync(plan, $"STEP_FAILED_AT_SEQUENCE_{step.Sequence}", ct);
             }
             commands.Add(cmdResult.Value);
         }
@@ -329,6 +322,14 @@ public class CommandPlanExecutor
             await _planRepo.UpdateAsync(plan, ct);
     }
 
+    private async Task<ExecutionResult> AbortAllocatedDispatchAsync(CommandPlan plan, string failureCode, CancellationToken ct)
+    {
+        plan.AbortAllocatedDispatch(failureCode);
+        // ReleaseAsync persists the aggregate even when its manual hold prevents a release.
+        await _resourceManager.ReleaseAsync(plan, ct);
+        return new ExecutionResult(false, plan.FailureCode);
+    }
+
     private async Task<Guid> PrepareStepAsync(CommandPlan plan, CommandPlanStep step, CancellationToken ct)
     {
         var commandId = Guid.NewGuid();
@@ -349,7 +350,7 @@ public class CommandPlanExecutor
             var command = await ExecuteSingleStepAsync(step, plan, system, roomId, ct);
             if (command.HasValue)
                 commands.Add(command.Value);
-            else if (step.Required)
+            else
                 return await AbortHvacParallelDispatchAsync(plan, step, commands, ct);
         }
         return null;
@@ -364,7 +365,7 @@ public class CommandPlanExecutor
             if (step.CommandId is { } id)
             {
                 // Include the failing attempt: CreateAsync can throw after committing its command.
-                var prevented = await TryPreventQueuedDispatchAsync(new CommandIdDto(id), ct);
+                var prevented = await TryPreventQueuedDispatchAsync(new CommandIdDto(id), step.CapabilityCode, ct);
                 requiresReconciliation |= !prevented;
                 if (prevented && !step.IsTerminal) step.Cancel();
             }
@@ -386,13 +387,18 @@ public class CommandPlanExecutor
         return new ExecutionResult(false, failureCode, commands);
     }
 
-    private async Task<bool> TryPreventQueuedDispatchAsync(CommandIdDto id, CancellationToken ct)
+    private async Task<bool> TryPreventQueuedDispatchAsync(CommandIdDto id, string capabilityCode, CancellationToken ct)
     {
         try
         {
             // A failed Commands transaction can leave tracked changes behind. Inspect committed
             // state and cancel in a fresh scope per command, even when another cancellation fails.
             await using var scope = _scopeFactory.CreateAsyncScope();
+            var catalog = scope.ServiceProvider.GetRequiredService<ICapabilityCatalog>();
+            // CancelAsync can request a device cancellation if the command publishes after our
+            // status read. A fast cancellation acknowledgement would not prove it never published.
+            if (await catalog.GetDefinitionAsync(capabilityCode, ct) is not { SupportsCancellation: false }) return false;
+
             var commands = scope.ServiceProvider.GetRequiredService<ICommandsModule>();
             var status = await commands.GetStatusAsync(id, ct);
             // A missing row after an exception does not prove a failed commit could not land.
@@ -447,30 +453,6 @@ public class CommandPlanExecutor
         }
     }
 
-    private async Task ExecuteSafeStopAsync(CommandPlan plan, EngineeringSystem system, CancellationToken ct)
-    {
-        var stopSteps = _safeStopPlanner.PlanSafeStop(plan, system);
-        foreach (var stopStep in stopSteps)
-        {
-            var selection = await _deviceSelector.SelectByRoleAsync(system, stopStep.DeviceRole!,
-                stopStep.CapabilityCode, ct);
-            if (!selection.IsSuccess) continue;
-
-            var parJson = System.Text.Json.JsonSerializer.Serialize(new { speedPct = 0, positionPct = 15, outputPct = 0, enabled = false });
-            var cmdReq = new CreateCommandRequestDto(
-                BuildingId: system.BuildingId.ToString(),
-                RoomId: null,
-                DeviceId: selection.DeviceId!.Value.ToString()!,
-                CapabilityCode: stopStep.CapabilityCode,
-                Operation: stopStep.Operation,
-                ParametersJson: parJson,
-                CreatedBy: "system:engineering-systems:hvac-safe-stop",
-                CorrelationId: null);
-
-            try { await _commandsModule.CreateAsync(cmdReq, ct); }
-            catch { }
-        }
-    }
 }
 
 public record ExecutionResult(bool Success, string? FailureCode, List<CommandIdDto>? CommandIds = null);

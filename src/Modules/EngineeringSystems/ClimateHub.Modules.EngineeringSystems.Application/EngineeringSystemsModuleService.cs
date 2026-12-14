@@ -88,6 +88,10 @@ public class EngineeringSystemsModuleService : IEngineeringSystemsModule
         if (plan.IsTerminal)
             return new CancelCommandPlanResultDto(false, EngineeringErrors.CommandPlanAlreadyTerminal);
 
+        // A plan being dispatched (including a legacy Allocated plan) is not safe to release.
+        if (plan.Status == CommandPlanStatus.Allocated)
+            return new CancelCommandPlanResultDto(false, EngineeringErrors.CommandPlanCannotBeCancelled);
+
         plan.Cancel();
         await _resourceManager.ReleaseAsync(plan, cancellationToken);
         return new CancelCommandPlanResultDto(true, null);
