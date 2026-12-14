@@ -125,16 +125,17 @@ try
         ForwardLimit = 1
     });
 
-    // Security middleware (order matters: rate limiting runs early, before everything heavy).
     app.UseMiddleware<SecurityHeadersMiddleware>();
-    app.UseRateLimiter();
 
     var corsOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? ["http://localhost:5173"];
     app.UseCors(policy => policy
         .WithOrigins(corsOrigins)
         .AllowAnyMethod()
-        .AllowAnyHeader());
+        .AllowAnyHeader()
+        .WithExposedHeaders("Retry-After"));
 
+    // Apply CORS to rejected requests as well, while still throttling before authentication.
+    app.UseRateLimiter();
     app.UseAuthentication();
     app.UseSerilogRequestLogging();
     app.UseAuthorization();

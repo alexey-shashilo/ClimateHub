@@ -106,8 +106,9 @@ export async function streamEnvironmentEvents(signal: AbortSignal, onEvent: (eve
         else if (response.status !== 408 && response.status < 500) return;
       } else {
         await readFrames(response.body, signal, (frame) => {
+          if (frame.id !== undefined && /^(?:0|[1-9]\d*)?$/.test(frame.id)) lastEventId = frame.id;
+          if (!frame.data) return; // An ID-only checkpoint is not a delivered event.
           backoff = 2_000;
-          if (frame.id !== undefined && /^(?:[1-9]\d*)?$/.test(frame.id)) lastEventId = frame.id;
           const event = parseEnvironmentEvent(frame);
           if (event) onEvent(event);
         });

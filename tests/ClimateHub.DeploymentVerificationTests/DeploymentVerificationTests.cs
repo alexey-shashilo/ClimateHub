@@ -137,6 +137,8 @@ public class FullStackFixture : WebApplicationFactory<Program>, IAsyncLifetime
                 ["Jwt:SigningKey"] = "test-signing-key-that-is-at-least-32-characters-long",
                 ["Jwt:Issuer"] = "ClimateHub",
                 ["Jwt:Audience"] = "ClimateHub.Api",
+                ["RateLimiting:Auth:PermitLimit"] = "1",
+                ["Cors:AllowedOrigins:0"] = "http://localhost:5173",
             });
         });
         return base.CreateHost(builder);
@@ -213,6 +215,20 @@ public class DeploymentVerificationTests : IClassFixture<FullStackFixture>
         using var unauth = _fixture.CreateClient();
         var resp = await unauth.GetAsync("/api/v1/buildings");
         Assert.Equal(System.Net.HttpStatusCode.Unauthorized, resp.StatusCode);
+    }
+
+    [Fact]
+    public async Task ThrottledLogin_ExposesStatusAndRetryAfterToAllowedOrigin()
+    {
+        using var client = _fixture.CreateClient();
+        client.DefaultRequestHeaders.Add("Origin", "http://localhost:5173");
+        var credentials = new { username = $"missing-{Guid.NewGuid():N}", password = "not-a-real-password" };
+        using var first = await client.PostAsJsonAsync("/api/v1/auth/login", credentials);
+        Assert.Equal(System.Net.HttpStatusCode.Unauthorized, first.StatusCode);
+        using var throttled = await client.PostAsJsonAsync("/api/v1/auth/login", credentials);
+        Assert.Equal(System.Net.HttpStatusCode.TooManyRequests, throttled.StatusCode);
+        Assert.Equal("http://localhost:5173", Assert.Single(throttled.Headers.GetValues("Access-Control-Allow-Origin")));
+        Assert.Contains("Retry-After", throttled.Headers.GetValues("Access-Control-Expose-Headers"));
     }
 
     [Fact]

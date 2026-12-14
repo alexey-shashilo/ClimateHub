@@ -72,6 +72,29 @@ it('opens an authenticated stream without URL credentials and resumes with Last-
   await browserSession.signOut();
 });
 
+it.each(['0', '9007199254740993'])('resumes from checkpoint %s without emitting an event', async (id) => {
+  vi.useFakeTimers();
+  const first = stream();
+  const second = stream();
+  const fetcher = vi.spyOn(browserSession, 'fetch')
+    .mockResolvedValueOnce(first.response)
+    .mockResolvedValueOnce(second.response);
+  const controller = new AbortController();
+  const onEvent = vi.fn();
+  const done = streamEnvironmentEvents(controller.signal, onEvent);
+  first.push(`: connected\nid: ${id}\n\n`);
+  first.close();
+  await vi.advanceTimersByTimeAsync(2_000);
+
+  expect(onEvent).not.toHaveBeenCalled();
+  expect(new Headers(fetcher.mock.calls[1][1]?.headers).get('Last-Event-ID')).toBe(id);
+  second.push(event('a'));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onEvent).toHaveBeenCalledExactlyOnceWith({ type: 'environment.updated', roomId: 'a' });
+  controller.abort();
+  await done;
+});
+
 it('invalidates only the current room and replaces its stream on room changes and unmount', async () => {
   const streams: ReturnType<typeof stream>[] = [];
   const connection = vi.spyOn(browserSession, 'fetch').mockImplementation(async () => {
