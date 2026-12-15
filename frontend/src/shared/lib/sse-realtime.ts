@@ -86,11 +86,15 @@ function waitToReconnect(delay: number, signal: AbortSignal) {
   });
 }
 
-export async function streamEnvironmentEvents(signal: AbortSignal, onEvent: (event: EnvironmentEvent) => void) {
+export async function streamEnvironmentEvents(signal: AbortSignal, onEvent: (event: EnvironmentEvent) => void,
+  onConnectionChange?: (connected: boolean, refreshSnapshot?: boolean) => void) {
   let lastEventId = '';
   let backoff = 2_000;
+  let attempted = false;
   while (!signal.aborted) {
     let delay = backoff;
+    const refreshSnapshot = attempted && !lastEventId;
+    attempted = true;
     try {
       const response = await browserSession.fetch(`${apiBaseUrl}/api/v1/events/all`, {
         headers: {
@@ -105,6 +109,11 @@ export async function streamEnvironmentEvents(signal: AbortSignal, onEvent: (eve
         if (response.status === 429) delay = 60_000;
         else if (response.status !== 408 && response.status < 500) return;
       } else {
+        if (signal.aborted) {
+          void response.body.cancel().catch(() => {});
+          return;
+        }
+        onConnectionChange?.(true, refreshSnapshot);
         await readFrames(response.body, signal, (frame) => {
           if (frame.id !== undefined && /^(?:0|[1-9]\d*)?$/.test(frame.id)) lastEventId = frame.id;
           if (!frame.data) return; // An ID-only checkpoint is not a delivered event.
@@ -119,6 +128,8 @@ export async function streamEnvironmentEvents(signal: AbortSignal, onEvent: (eve
         if (error.status === 429) delay = 60_000;
         else if (error.status !== 408) return;
       }
+    } finally {
+      if (!signal.aborted) onConnectionChange?.(false);
     }
     await waitToReconnect(delay, signal);
     backoff = Math.min(backoff * 2, 30_000);
