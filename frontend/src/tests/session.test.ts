@@ -106,4 +106,25 @@ describe('browser session', () => {
     expect(authorization(init)).toBe('Bearer access-new');
     expect(JSON.parse(String(init?.body))).toEqual({ refreshToken: 'refresh-new' });
   });
+
+  it('attempts to revoke the existing token when refresh is throttled during sign-out', async () => {
+    const session = createSession('');
+    let finishRefresh!: (response: Response) => void;
+    request.mockResolvedValueOnce(json(pair('old')))
+      .mockResolvedValueOnce(json({}, 401))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishRefresh = resolve; }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await session.signIn('person@example.com', 'password');
+    const interrupted = session.fetch('/buildings');
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+    const signedOut = session.signOut();
+    expect(session.getSnapshot()).toBe('signed-out');
+    finishRefresh(json({}, 429));
+    await expect(interrupted).rejects.toMatchObject({ status: 429 });
+    await signedOut;
+    const [url, init] = request.mock.calls[3];
+    expect(url).toBe('/api/v1/auth/revoke');
+    expect(authorization(init)).toBe('Bearer access-old');
+    expect(JSON.parse(String(init?.body))).toEqual({ refreshToken: 'refresh-old' });
+  });
 });

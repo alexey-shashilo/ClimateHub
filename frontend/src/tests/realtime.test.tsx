@@ -7,6 +7,8 @@ import { browserSession } from '@shared/api/session';
 import { queryKeys } from '@shared/lib/query-keys';
 import { streamEnvironmentEvents } from '@shared/lib/sse-realtime';
 import { useRealtimeEnvironment } from '@shared/lib/use-realtime-environment';
+import { useRoomEnvironment } from '@features/building-navigation/hooks';
+import { roomApi } from '@shared/api/endpoints';
 
 vi.mock('@shared/api/http', async (importOriginal) => ({
   ...await importOriginal<typeof import('@shared/api/http')>(),
@@ -93,6 +95,43 @@ it.each(['0', '9007199254740993'])('resumes from checkpoint %s without emitting 
   expect(onEvent).toHaveBeenCalledExactlyOnceWith({ type: 'environment.updated', roomId: 'a' });
   controller.abort();
   await done;
+});
+
+it('refreshes the snapshot on reconnect without a checkpoint', async () => {
+  vi.useFakeTimers();
+  const first = stream();
+  const second = stream();
+  vi.spyOn(browserSession, 'fetch').mockResolvedValueOnce(first.response).mockResolvedValueOnce(second.response);
+  const controller = new AbortController();
+  const connection = vi.fn();
+  const done = streamEnvironmentEvents(controller.signal, vi.fn(), connection);
+  first.close();
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(connection.mock.calls).toEqual([[true, false], [false], [true, true]]);
+  controller.abort();
+  await done;
+});
+
+it('polls the room snapshot when the user has no SSE permission', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(browserSession, 'fetch').mockResolvedValue(new Response(null, { status: 403 }));
+  const snapshot = vi.spyOn(roomApi, 'getEnvironment').mockResolvedValue({} as Awaited<ReturnType<typeof roomApi.getEnvironment>>);
+  const queryClient = new QueryClient();
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+  );
+  const { result, unmount } = renderHook(() => {
+    const live = useRealtimeEnvironment('a');
+    useRoomEnvironment('a', live);
+    return live;
+  }, { wrapper });
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(result.current).toBe(false);
+  expect(snapshot).toHaveBeenCalledTimes(1);
+  await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+  expect(snapshot).toHaveBeenCalledTimes(2);
+  unmount();
+  queryClient.clear();
 });
 
 it('invalidates only the current room and replaces its stream on room changes and unmount', async () => {

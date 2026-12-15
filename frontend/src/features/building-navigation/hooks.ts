@@ -37,12 +37,13 @@ export function useRoom(roomId: string | undefined) {
   });
 }
 
-export function useRoomEnvironment(roomId: string | undefined) {
+export function useRoomEnvironment(roomId: string | undefined, live = false) {
   return useQuery({
     queryKey: queryKeys.rooms.environment(roomId ?? ''),
     queryFn: ({ signal }) => roomApi.getEnvironment(roomId!, signal),
     enabled: !!roomId,
     staleTime: 15000,
+    refetchInterval: live ? false : 15_000,
   });
 }
 

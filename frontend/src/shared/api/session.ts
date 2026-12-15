@@ -129,7 +129,14 @@ export function createSession(baseUrl: string) {
       try {
         if (pending) {
           // A successful in-flight refresh revokes its rotated token instead of saving it.
-          await pending;
+          try {
+            await pending;
+          } catch (error) {
+            // AbortError after rotation means refresh already attempted to revoke the new pair.
+            if (current && !(error instanceof DOMException && error.name === 'AbortError')) {
+              await revoke(current);
+            }
+          }
         } else if (current) {
           if (Date.parse(current.expiresAt) <= Date.now()) {
             await revoke(await accept(await post('refresh', { refreshToken: current.refreshToken })));

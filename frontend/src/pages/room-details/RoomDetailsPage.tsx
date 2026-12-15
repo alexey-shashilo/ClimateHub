@@ -70,9 +70,9 @@ function EngineeringSystemsSection({ roomId }: { roomId: string }) {
 export function RoomDetailsPage() {
   const { roomId } = useParams<{ roomId: string }>();
   const { data: room, isLoading: roomLoading, error: roomError } = useRoom(roomId);
-  const { data: env, isLoading: envLoading } = useRoomEnvironment(roomId);
+  const live = useRealtimeEnvironment(roomId);
+  const { data: env, isLoading: envLoading } = useRoomEnvironment(roomId, live);
   const { data: devices, isLoading: devicesLoading } = useRoomDevices(roomId);
-  useRealtimeEnvironment(roomId);
 
   if (roomLoading || envLoading) {
     return <Center h={300}><Loader /></Center>;
@@ -84,6 +84,7 @@ export function RoomDetailsPage() {
 
   return (
     <Stack gap="lg">
+      {!live && <Text c="dimmed" size="sm">Поток обновлений недоступен. Данные запрашиваются каждые 15 секунд, пока вкладка активна.</Text>}
       <Group justify="space-between" align="flex-start">
         <Stack gap={4}>
           <Title order={2}>{env?.roomName ?? room.name}</Title>
