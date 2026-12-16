@@ -1,0 +1,22 @@
+services:
+  mosquitto:
+    ports:
+      - target: 8883
+        published: "${MQTT_TLS_PORT:-8883}"
+        host_ip: "${MQTT_TLS_BIND_ADDRESS:?Set MQTT_TLS_BIND_ADDRESS to the intended host interface}"
+        protocol: tcp
+    volumes:
+      - ./mqtt/mosquitto.tls.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mqtt/mosquitto.prod.conf:/mosquitto/base/production.conf:ro
+      - type: bind
+        source: ${MQTT_TLS_CERT_FILE:?Set MQTT_TLS_CERT_FILE to the server certificate chain}
+        target: /mosquitto/tls/server.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MQTT_TLS_KEY_FILE:?Set MQTT_TLS_KEY_FILE to the server private key}
+        target: /mosquitto/tls/server.key
+        read_only: true
+        bind:
+          create_host_path: false

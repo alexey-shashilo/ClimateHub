@@ -14,6 +14,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Smoke-test opt-in MQTT TLS
+        run: bash deploy/mqtt/check-tls.sh
+
       - name: Build and verify Docker image bundle
         shell: bash
         env:
@@ -22,6 +25,10 @@ jobs:
           archive="$RUNNER_TEMP/climatehub-images.tar.gz"
           manifest="$RUNNER_TEMP/climatehub-images.tsv"
           config=$(docker compose --env-file deploy/.env.example -f deploy/docker-compose.production.yml config --format json)
+          jq -e '(.services.mosquitto.ports // []) | length == 0' <<< "$config" > /dev/null
+          tls_config=$(MQTT_TLS_BIND_ADDRESS=127.0.0.1 MQTT_TLS_CERT_FILE=/tmp/test.crt MQTT_TLS_KEY_FILE=/tmp/test.key \
+            docker compose --env-file deploy/.env.example -f deploy/docker-compose.production.yml -f deploy/docker-compose.mqtt-tls.yml config --format json)
+          jq -e '.services.mosquitto.ports | length == 1 and .[0].target == 8883 and .[0].host_ip == "127.0.0.1"' <<< "$tls_config" > /dev/null
           tags=()
           declare -A expected_ids
           for image in api gateway migrator caddy; do
